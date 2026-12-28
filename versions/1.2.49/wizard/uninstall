@@ -1,0 +1,23 @@
+[
+  {
+    "stepTitle": "卸载选项",
+    "items": [
+      {
+        "type": "switch",
+        "field": "wizard_restore",
+        "label": "恢复飞牛系统原始壁纸",
+        "initValue": "true"
+      },
+      {
+        "type": "switch",
+        "field": "wizard_purge_data",
+        "label": "删除已下载的壁纸和日志",
+        "initValue": "false"
+      },
+      {
+        "type": "tips",
+        "helpText": "「恢复飞牛系统原始壁纸」只把登录页与桌面切回系统默认，不影响已下载的文件。\n「删除壁纸和日志」会清空本应用的数据目录（已下载壁纸、图片说明、运行日志、原始壁纸备份）；默认关闭以保留数据，方便重装后继续使用。说明：卸载本身一定会删除定时任务、轮播守护进程和已安装脚本。"
+      }
+    ]
+  }
+]

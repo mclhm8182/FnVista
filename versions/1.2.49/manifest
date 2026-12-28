@@ -1,0 +1,21 @@
+appname=fnos-bing-wallpaper
+version=1.2.49
+display_name=飞牛视野
+desc=飞牛视野：每天自动把 Bing 每日壁纸设为 fnOS 桌面与登录页，底部显示屏保同款图片说明；支持你的照片加入壁纸池轮换、最快 30 秒自动轮播（带淡入淡出）、全屏屏保与天气时钟。4K 原图一键下载（真实标题命名），运行日志可查。原始壁纸自动备份可随时还原，分辨率自动适配。iOS 风格设置页。
+source=thirdparty
+platform=all
+
+maintainer=mclhm8182
+maintainer_url=https://github.com/mclhm8182/FnVista
+distributor=mclhm8182
+distributor_url=https://github.com/mclhm8182/FnVista
+
+ctl_stop=true
+checkport=false
+install_type=root
+disable_authorization_path=true
+
+desktop_uidir=ui
+desktop_applaunchname=fnos-bing-wallpaper.main
+
+changelog=1.2.49｜对齐商店版 1.2.48 全部功能：桌面底部两行 Bing 字幕、4K 原图 ⤓ 下载（真实标题命名）、浏览器分辨率自适应与点击高亮即时跳转、首次点击每日自动更新强制生效、运行日志修复、国内城市中文/拼音天气联想与贴边弹窗、卸载可选删除数据；保留 root 权限下的秒级桌面自动轮播、淡入淡出与登录页壁纸，自动轮换按设置页从上到下的顺序循环（合并轮播时包含我的照片），主图与高亮实时跟随当前桌面壁纸；自动轮换开启时点选某张图片会立即切换但保持轮换继续，到点从所选位置的下一张接上；修复桌面淡入淡出过渡时中间闪出当日每日壁纸的问题，点选高亮即时固定不再回跳，并新增桌面成图缓存与 1 秒探测让切换更快。

@@ -44,7 +44,7 @@ JS_MARK="fnos-bing-wp-js"
 # v1.6.1: 注入的 JS 内容会随版本演进（如新增淡入淡出），用版本令牌判断
 # zip/live 里的旧 JS 是否需要被替换，避免「已打过补丁就跳过」导致升级后
 # 新逻辑（淡入淡出）始终不生效。
-JS_VER="fnos-bing-wp-js-1.6.2-fade"
+JS_VER="fnos-bing-wp-js-1.6.7-fade"
 STATE="$DATA_DIR/www-patch-entries"
 FAIL_FLAG="$DATA_DIR/.zip-patch-failed"
 LOG_FILE="/var/log/fnos-bing-wallpaper.log"
@@ -139,10 +139,15 @@ if [ "$needs_patch" -eq 0 ]; then
 fi
 
 # 需要修补：失败退避（1 小时内不重复尝试，避免日志刷屏）
+# 但如果线上还是旧版 JS_VER（刚升级），必须立刻无视退避重新打补丁
 if [ -f "$FAIL_FLAG" ]; then
   ft=$(stat -c %Y "$FAIL_FLAG" 2>/dev/null || echo 0)
   now=$(date +%s)
-  [ $((now - ft)) -lt 3600 ] && exit 0
+  if ! grep -q "$JS_VER" "$WROOT/index.html" 2>/dev/null; then
+    rm -f "$FAIL_FLAG"
+  elif [ $((now - ft)) -lt 3600 ]; then
+    exit 0
+  fi
 fi
 
 # ---------- 全量修补（以线上文件为基础，zip 条目加密无法解压） ----------
@@ -169,10 +174,9 @@ style = ('<style id="%s">[style*="wallpaper-1.webp"]'
          '{background-image:url("/static/bg/wallpaper-1.webp") !important}</style>') % css
 code = """(function(){
   var KEY='/sac/desktop/v1/bgImg/';
-  /* PATCH_VER: fnos-bing-wp-js-1.6.2-fade */
+  /* PATCH_VER: fnos-bing-wp-js-1.6.7-fade */
   var FADE=1200; /* 淡入淡出时长(ms)，仿 aerial-tv */
   var MARK={};   /* base -> 上次内容标记（content-length/content-range） */
-  var BUSY={};   /* base -> 是否正在淡入淡出（防止重叠） */
   function stripQ(u){return (u||'').split('?')[0];}
   /* 取 8x8 缩略指纹：内容变了指纹就变，与 _wp 时间戳无关 */
   function hashOf(img){
@@ -216,12 +220,30 @@ code = """(function(){
     var tz=parseInt(getComputedStyle(el).zIndex); if(isNaN(tz))tz=0;
     clone.style.cssText+=';position:absolute;left:'+(er.left-or.left)+'px;top:'+(er.top-or.top)+'px;'+
       'width:'+er.width+'px;height:'+er.height+'px;pointer-events:none;opacity:1;'+
-      'transition:opacity '+FADE+'ms ease;z-index:'+(tz+1)+';';
+      'transition:opacity 600ms ease;z-index:'+(tz+1)+';';
+    clone.setAttribute('data-fnos-wp-clone','1');
     op.appendChild(clone);
-    elSet(el,newSrc);                 /* 原元素立刻换上新图（被克隆盖住，肉眼不可见） */
-    void clone.offsetWidth;           /* 强制回流，让过渡生效 */
-    clone.style.opacity='0';          /* 克隆淡出，露出下方已更新的原元素 */
-    setTimeout(function(){if(clone.parentNode)clone.parentNode.removeChild(clone);},FADE+200);
+    /* 两段式 CSS 淡出（合成器驱动，后台也不会卡住）：
+       外网/手机下 700KB~1.7MB 新图常要 2~3 秒才下完。旧版等下载完才启动动画，
+       用户会以为「点了几秒没反应」；若不等就淡完，又会退回旧图。
+       这里立即启动第一段：600ms 内淡淡退到 0.65（已有明显反应，旧图仍盖住主体，
+       不会露白或闪回）；新图到位后在克隆层底下悄悄换掉原元素地址，再切到原来的
+       FADE 时长舒缓淡完。 */
+    var applied=false;
+    function apply(){
+      if(applied)return; applied=true;
+      clone.style.transition='opacity '+FADE+'ms ease';
+      void clone.offsetWidth;
+      clone.style.opacity='0';
+      elSet(el,newSrc);
+      setTimeout(function(){if(clone.parentNode)clone.parentNode.removeChild(clone);},FADE+300);
+    }
+    void clone.offsetWidth;
+    clone.style.opacity='0.65';
+    var pre=new Image();
+    pre.onload=pre.onerror=apply;
+    pre.src=newSrc;
+    setTimeout(apply,2500); /* 网络异常时兜底，避免一直不换 */
   }
   /* 用 Range 请求只读响应头（不下载正文），以 content-length / content-range 判断壁纸
      内容是否变化；彻底规避跨域染色（只读头部、不读像素），淡入淡出一定会触发 */
@@ -240,29 +262,40 @@ code = """(function(){
       for(i=0;i<els.length;i++){var b=elBase(els[i]);if(!b)continue;if(!seen[b]){seen[b]=1;bases.push(b);}}
       for(i=0;i<bases.length;i++){
         (function(base){
-          if(BUSY[base])return;
           getMarker(base+'?_wp='+Date.now()).then(function(mk){
             var st=MARK[base];
             if(st===undefined){MARK[base]=mk;return;}   /* 首拍只记录，不闪 */
             if(st===mk)return;                          /* 内容没变，保持，不刷新 */
             MARK[base]=mk;
-            BUSY[base]=true;
+            /* 连续点选时先清掉尚未淡完的旧克隆层，让新过渡立即接管，不必等 BUSY 超时 */
+            var oldClones=document.querySelectorAll('[data-fnos-wp-clone]'),q;
+            for(q=0;q<oldClones.length;q++) if(oldClones[q].parentNode) oldClones[q].parentNode.removeChild(oldClones[q]);
             var a=listEls(),k;
             for(k=0;k<a.length;k++){
               var el=a[k]; if(elBase(el)!==base)continue;
               var newSrc=base+'?_wp='+Date.now();
-              var oldSrc=elBase(el);
+              /* 克隆必须用当前元素实际显示的完整地址（含 ?_wp 时间戳）。
+                 旧版用 elBase(el) 去掉了时间戳，命中浏览器对裸 URL 的旧缓存
+                 （最初每日自动更新写入的当天图），导致每次换图都先闪出那张。 */
+              var oldSrc=elOld(el);
               if(el.tagName==='IMG')crossfade(el,newSrc,oldSrc,true);
               else crossfade(el,newSrc,oldSrc,false);
             }
-            setTimeout(function(){BUSY[base]=false;},FADE+400);
           }).catch(function(){});
         })(bases[i]);
       }
     }catch(e){}
   }
-  setInterval(tick,3000);
+  setInterval(tick,1000); /* 1 秒一拍：点选后不再等最多 3 秒才察觉变化（Range 探测仅 1 字节） */
   tick();
+  /* 手机切回桌面 / 页面从后台恢复时立即检测，不再等下一个定时器拍（后台节流可能挂起数秒） */
+  document.addEventListener('visibilitychange',function(){if(!document.hidden)tick();});
+  window.addEventListener('focus',tick);
+  window.addEventListener('pageshow',tick);
+  /* 设置页点选成功后写入 localStorage，同源桌面页立刻触发一次检测，缩短等待 */
+  window.addEventListener('storage',function(e){
+    if(e.key==='fnos-wp-applied') setTimeout(tick,120);
+  });
 })();"""
 script = '<script id="%s">%s</script>' % (js, code)
 # 已先剥离旧注入，这里无条件重新写入最新 style + script（含 PATCH_VER 令牌）

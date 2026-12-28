@@ -1,7 +1,7 @@
 #!/bin/bash
 # ============================================================
 #  index.cgi - 飞牛视野 设置页（aerial-tv 风格 · 单页滚动 · AJAX）
-#  由飞牛统一入口调用: /cgi/ThirdParty/fnos-bing-wallpaper/index.cgi/
+#  由飞牛统一入口调用: /cgi/ThirdParty/fnos-bing-wallpaper/index.cgi/（root 权限）
 #  系统已校验 NAS 登录态；所有参数均严格校验，不拼接执行用户输入。
 #
 #  信息架构（v1.6.6）:
@@ -22,13 +22,17 @@
 #    force         后台抓取今日 Bing 并应用（开启每日自动更新）
 #    force_status  查询后台抓取状态
 #    restore       恢复系统原始壁纸
-#    apply&file=   固定显示某张 Bing 壁纸（暂停自动更新，零断连）
-#    applysrc&p=   选用某张我的照片（零断连）
+#    apply&file=   立即应用某张 Bing 壁纸（保留自动轮换开关，零断连）
+#    applysrc&p=   立即应用某张我的照片（保留自动轮换开关，零断连）
 #    addfiles      勾选的本地图片加入「我的照片」（files= 换行分隔）
 #    removefile    从「我的照片」移除一个本地文件（p=）
 #    listdir&dir=  浏览本地目录（仅图片）
 #    thumb         缩略图：file= 为 Bing，p= 为本地图片
-#    curthumb      当前桌面壁纸缩略图（applied/desktop.jpg）
+#    curthumb_small 首屏预览小图（800px，可缓存）
+#    curthumb      当前桌面壁纸大图（applied/desktop.jpg，按需）
+#    fullimg       4K Bing 原图（真实标题命名，不带字幕）
+#    citygeojs     内置中国行政区划经纬度+拼音表
+#    report_screen 浏览器分辨率上报（多设备取最大，上限 2560）
 #    backfill      后台补齐最近 7 天 Bing 历史
 #    logs          最近 200 行运行日志
 #    ajax=1        任意动作附加此参数时返回 JSON（供前端 fetch）
@@ -47,6 +51,7 @@ CRON_UPDATE_BIN="/usr/local/sbin/fnos-cron-update.sh"
 LOG_FILE="/var/log/fnos-bing-wallpaper.log"
 FFMPEG="$(command -v ffmpeg 2>/dev/null || true)"
 FFPROBE="$(command -v ffprobe 2>/dev/null || true)"
+UI_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # ---------- 输出辅助 ----------
 json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr -d '\n\r\t'; }
@@ -156,24 +161,77 @@ if [ -n "$QS" ]; then
   ACTION="$(sanitize "$(get_param action)")"
 
   case "$ACTION" in
+    citygeojs)
+      # 内置中国行政区划经纬度表（免密钥、离线可用），供天气城市联想与定位使用
+      printf 'Content-Type: application/javascript; charset=utf-8\r\nCache-Control: public, max-age=86400\r\n\r\n'
+      [ -f "$UI_DIR/citygeo.js" ] && cat "$UI_DIR/citygeo.js"
+      exit 0
+      ;;
+    report_screen)
+      mkdir -p "$DATA_DIR" 2>/dev/null
+      SW="$(sanitize "$(get_param w)")"
+      case "$SW" in
+        ''|*[!0-9]*) ;;
+        *)
+          # 只接受 960/1280/1920/2560/3840 近似的合理档位，避免异常值
+          if [ "$SW" -ge 960 ] && [ "$SW" -le 2560 ]; then
+            # 多设备就高不就低：壁纸是 NAS 全局一份，取所有上报设备中的最大
+            # 分辨率，避免高分屏被手机的小屏覆盖成糊图。
+            CUR_W="$(cat "$DATA_DIR/screen_width" 2>/dev/null | tr -d '\r\n ')"
+            case "$CUR_W" in ''|*[!0-9]*) CUR_W=0 ;; esac
+            [ "$SW" -gt "$CUR_W" ] && printf '%s\n' "$SW" > "$DATA_DIR/screen_width" 2>/dev/null
+          fi
+          ;;
+      esac
+      json_out "true" "ok"
+      exit 0
+      ;;
+
     save)
       BA="$(sanitize "$(get_param bing_auto)")"
       RO="$(sanitize "$(get_param rotate)")"
       RI="$(sanitize "$(get_param rotate_interval)")"
       case "$BA" in 1|0) ;; *) BA=0 ;; esac
       case "$RO" in 1|0) ;; *) RO=0 ;; esac
-      case "$RI" in 0.5|1|5|15|30|60|120|240) ;; *) RI=30 ;; esac
-      MERGE="$(sanitize "$(get_param merge)")"; case "$MERGE" in 1) ;; *) MERGE=0 ;; esac
-      SS_ON="$(sanitize "$(get_param ss_on)")"; case "$SS_ON" in 1) ;; *) SS_ON=0 ;; esac
-      SS_DELAY="$(sanitize "$(get_param ss_delay)")"; case "$SS_DELAY" in 1|5|10|20|30) ;; *) SS_DELAY=5 ;; esac
-      WO="$(get_param weather_on)"; case "$WO" in 1) ;; *) WO=0 ;; esac
-      WC="$(get_param weather_city)"; WC="$(printf '%s' "$WC" | tr -d '\n\r\t' | python3 -c 'import sys;print(sys.stdin.read()[:40])')"
+      case "$RI" in 0.5|1|5|15|30|60|120|240) ;; *) RI=5 ;; esac
+      # v1.2.14 修复：屏保/天气/合并轮播等字段与壁纸开关彼此独立。
+      # setAuto() 等只传 bing_auto/rotate，过去这里把缺失的 ss_on 等一律写成 0，
+      # 导致「从自定义图片切回每日自动更新」时屏保被连带关闭。
+      # 现在：参数未提供时保留当前值，只有显式传值才更新。
+      read_keep() { # read_keep <param> <file> <default>
+        # 关键：区分「参数未提供」与「参数显式为空」——后者用于清空天气城市。
+        local v
+        case "$QS" in
+          *"$1="*|*"&$1="*) v="$(get_param "$1")" ;;
+          *) v="" ;;
+        esac
+        if [ -z "$v" ]; then
+          # 参数缺失，或显式传空：对布尔字段按「缺失」处理（保留原值），
+          # weather_city 空值由调用方单独处理（见下方 WC 段）。
+          if [ -f "$2" ]; then v="$(cat "$2" 2>/dev/null | tr -d '\r\n')"; fi
+          [ -n "$v" ] || v="$3"
+        fi
+        printf '%s' "$v"
+      }
+      MERGE="$(sanitize "$(read_keep merge "$DATA_DIR/merge" 0)")"; case "$MERGE" in 1) ;; *) MERGE=0 ;; esac
+      SS_ON="$(sanitize "$(read_keep ss_on "$DATA_DIR/ss_on" 0)")"; case "$SS_ON" in 1) ;; *) SS_ON=0 ;; esac
+      SS_DELAY="$(sanitize "$(read_keep ss_delay "$DATA_DIR/ss_delay" 5)")"; case "$SS_DELAY" in 1|5|10|20|30) ;; *) SS_DELAY=5 ;; esac
+      WO="$(read_keep weather_on "$DATA_DIR/weather_on" 0)"; case "$WO" in 1) ;; *) WO=0 ;; esac
+      case "$QS" in
+        *weather_city=*) WC="$(get_param weather_city)" ;;
+        *) WC="$(cat "$DATA_DIR/weather_city" 2>/dev/null | tr -d '\r\n')" ;;
+      esac
+      WC="$(printf '%s' "$WC" | tr -d '\n\r\t' | python3 -c 'import sys;print(sys.stdin.read()[:40])')"
       # 二选一互斥：开启「轮流换」即关闭每日自动更新，反之亦然
       [ "$RO" = "1" ] && BA=0
       [ "$BA" = "1" ] && RO=0
       # 合并轮播仅在「每日自动更新关闭」时生效；开启每日更新时强制关闭合并
       [ "$BA" = "1" ] && MERGE=0
       PREV_BA="$(cat "$DATA_DIR/bing_auto" 2>/dev/null || echo 0)"
+      PREV_ROT="$(cat "$DATA_DIR/rotate" 2>/dev/null || echo 0)"
+      # v1.2.37: 前端点「每日自动更新」时带 force=1，无条件强制应用当日壁纸，
+      # 避免重装后 bing_auto 状态残留(=1)导致 "已开启" 但壁纸没真正切换。
+      FORCE="$(sanitize "$(get_param force)")"
       mkdir -p "$DATA_DIR" 2>/dev/null
       printf '%s\n' "$BA" > "$DATA_DIR/bing_auto"
       printf '%s\n' "$RO" > "$DATA_DIR/rotate"
@@ -184,21 +242,26 @@ if [ -n "$QS" ]; then
       printf '%s\n' "$WO" > "$DATA_DIR/weather_on"
       printf '%s\n' "$WC" > "$DATA_DIR/weather_city"
       [ "$BA" = "1" ] && rm -f "$DATA_DIR/bing_selected" 2>/dev/null
+      # 由关闭切到开启自动轮换：清掉轮播下标，让第一次切换就从页面最上方那张开始往下走
+      if [ "$PREV_ROT" != "1" ] && [ "$RO" = "1" ]; then
+        rm -f "$DATA_DIR/rotate_idx" 2>/dev/null
+      fi
       # 记录「当前选中的模块」，供自动轮换（源感知）判断轮播每日精选还是我的照片
       [ "$BA" = "1" ] && printf 'bing\n' > "$DATA_DIR/applied_src" 2>/dev/null
       [ "$RO" = "1" ] && [ ! -s "$DATA_DIR/applied_src" ] && printf 'bing\n' > "$DATA_DIR/applied_src" 2>/dev/null
       if [ -x "$CRON_UPDATE_BIN" ] && bash "$CRON_UPDATE_BIN" >/dev/null 2>&1; then
         if [ "$BA" = "1" ]; then
-          if [ "$PREV_BA" != "1" ]; then
-            # 由「未开启」切到「开启」时强制应用当日 Bing：每日脚本有「同一天不重复处理」
+          if [ "$PREV_BA" != "1" ] || [ "$FORCE" = "1" ]; then
+            # 由「未开启」切到「开启」、或前端显式 force 时强制应用当日 Bing：每日脚本有「同一天不重复处理」
             # 逻辑，今天早些时候若已应用过会被判跳过，导致恢复系统壁纸后重开每日精选
             # 不立即生效（要等到次日）。--force 绕过同日去重，桌面壁纸即时切回。
-            nohup bash "$DAILY_BIN" --force >/dev/null 2>&1 &
+            setsid nohup bash "$DAILY_BIN" --force >/dev/null 2>&1 < /dev/null &
             MSG="已开启每日自动更新，正在应用今日壁纸"
           else
             MSG="每日自动更新已开启"
           fi
         elif [ "$RO" = "1" ]; then
+          # 开源版 root 权限：拉起秒级守护进程，按「轮播间隔」自动切换桌面壁纸
           setsid nohup bash "$ROTATE_BIN" --ensure >/dev/null 2>&1 < /dev/null &
           MSG="已开启自动轮换，正在切换当前模块壁纸"
         else
@@ -235,7 +298,7 @@ if [ -n "$QS" ]; then
         else
           printf 'running\n' > "$DATA_DIR/force.status" 2>/dev/null
           : > "$DATA_DIR/force.out" 2>/dev/null
-          setsid nohup bash -c 'bash "$1" --force > "$2" 2>&1; printf "done\n" > "$3"' _ "$DAILY_BIN" "$DATA_DIR/force.out" "$DATA_DIR/force.status" >/dev/null 2>&1 < /dev/null &
+          setsid nohup bash -c '"$1" --force > "$2" 2>&1; printf "done\n" > "$3"' _ "$DAILY_BIN" "$DATA_DIR/force.out" "$DATA_DIR/force.status" >/dev/null 2>&1 < /dev/null &
           MSG="已开始更新今日壁纸"
         fi
       fi
@@ -247,6 +310,19 @@ if [ -n "$QS" ]; then
       printf 'Content-Type: application/json; charset=utf-8\r\n\r\n'
       printf '{"ok":true,"state":"%s","msg":"%s"}\n' \
         "$(json_escape "$FST")" "$(json_escape "$FOUT")"
+      exit 0
+      ;;
+
+    curstate)
+      # 轻量状态端点：自动轮换开启时前端定时轮询，同步顶部主图与缩略图高亮
+      CSRC=""; [ -f "$DATA_DIR/applied_src" ] && CSRC="$(cat "$DATA_DIR/applied_src" 2>/dev/null | tr -d '\r\n')"
+      CDET=""; [ -f "$DATA_DIR/applied_detail" ] && CDET="$(cat "$DATA_DIR/applied_detail" 2>/dev/null | tr -d '\r\n')"
+      CVER="$(stat -c '%Y_%s' "$APPLIED_DIR/desktop.jpg" 2>/dev/null || echo 0)"
+      [ -n "$CVER" ] || CVER=0
+      # no-store：iOS 应用内 WebView 对无缓存头的 GET 可能复用旧响应，轮询必须每次拿实时状态
+      printf 'Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store, no-cache, must-revalidate\r\n\r\n'
+      printf '{"ok":true,"wpver":"%s","src":"%s","detail":"%s"}\n' \
+        "$(json_escape "$CVER")" "$(json_escape "$CSRC")" "$(json_escape "$CDET")"
       exit 0
       ;;
 
@@ -277,12 +353,19 @@ if [ -n "$QS" ]; then
       F="$(sanitize "$(get_param file)")"
       if printf '%s' "$F" | grep -qE '^bing-[0-9]{8}\.jpg$' && [ -f "$WALL_DIR/$F" ]; then
         if [ -x "$SET_BIN" ]; then
-          # 点选某张 Bing 壁纸：固定显示它，停止每日自动更新，并停掉我的照片轮播（互斥）
+          # 点选某张 Bing 壁纸：立即应用这张，暂停每日自动更新；
+          # 自动轮换开关保持原样——开着就继续按间隔轮播，关着才固定停留在这张
+          ROT_ON="$(cat "$DATA_DIR/rotate" 2>/dev/null | tr -d '\r\n')"
           printf '0\n' > "$DATA_DIR/bing_auto"
           printf '%s\n' "$F" > "$DATA_DIR/bing_selected"
-          printf '0\n' > "$DATA_DIR/rotate"
           if bash "$SET_BIN" --desktop-only "$WALL_DIR/$F" >/dev/null 2>&1; then
-            MSG="已固定显示 ${F#bing-} 的壁纸（每日自动更新已暂停）"
+            if [ "$ROT_ON" = "1" ] && [ -x "$ROTATE_BIN" ]; then
+              bash "$ROTATE_BIN" --sync-index "$WALL_DIR/$F" >/dev/null 2>&1
+              bash "$ROTATE_BIN" --ensure >/dev/null 2>&1
+              MSG="已切换为所选壁纸，自动轮换将继续"
+            else
+              MSG="已固定显示 ${F#bing-} 的壁纸（每日自动更新已暂停）"
+            fi
           else
             MSG="应用失败：壁纸设置脚本执行出错"; OK="false"
           fi
@@ -302,6 +385,7 @@ if [ -n "$QS" ]; then
         MSG="找不到 $SET_BIN"; OK="false"
       else
         printf '0\n' > "$DATA_DIR/bing_auto"
+        ROT_ON="$(cat "$DATA_DIR/rotate" 2>/dev/null | tr -d '\r\n')"
       TMPJ="$DATA_DIR/.apply_tmp.jpg"
         if [ "$(media_type "$P")" = "img" ] && render_jpg "$P" "$TMPJ"; then
           if bash "$SET_BIN" --desktop-only "$TMPJ" >/dev/null 2>&1; then
@@ -309,7 +393,13 @@ if [ -n "$QS" ]; then
             # 导致「我的照片」高亮绿框对不上）。这里用原始路径覆盖，供前端比对高亮。
             printf 'photo\n' > "$DATA_DIR/applied_src"
             printf '%s\n' "$P" > "$DATA_DIR/applied_detail"
-            MSG="已应用：${P##*/}"
+            if [ "$ROT_ON" = "1" ] && [ -x "$ROTATE_BIN" ]; then
+              bash "$ROTATE_BIN" --sync-index "$P" >/dev/null 2>&1
+              bash "$ROTATE_BIN" --ensure >/dev/null 2>&1
+              MSG="已应用：${P##*/}，自动轮换将继续"
+            else
+              MSG="已应用：${P##*/}"
+            fi
           else
             MSG="应用失败：壁纸设置脚本执行出错"; OK="false"
           fi
@@ -322,6 +412,8 @@ if [ -n "$QS" ]; then
 
     addfiles)
       RAW="$(get_param files)"
+      # 诊断：记录 SDK 返回的原始路径格式（排查加入失败）
+      printf '[%s] [addfiles raw] %s\n' "$(date '+%F %T')" "$RAW" >> "$DATA_DIR/addfiles_debug.log" 2>/dev/null
       TMP="$DATA_DIR/.custom_files.add"
       : > "$TMP" 2>/dev/null
       ADDED=0
@@ -438,6 +530,26 @@ PY
       fi
       ;;
 
+    browsehome)
+      # 列出所有可列的照片目录。父目录 /vol1/1000 对包用户不可列，
+      # 因此用常见目录名逐个试探（os.listdir 成功 = 有 ACL = 已授权）。
+      BHOME_BODY="$(python3 -c '
+import os,json
+cands=["Photos","photo","图片","Pictures","Download","Downloads","Movie","Movies","DCIM"]
+homes=[]
+for nm in cands:
+    p="/vol1/1000/"+nm
+    if not os.path.isdir(p): continue
+    try:
+        os.listdir(p)
+    except OSError:
+        continue
+    homes.append({"path":p,"name":nm})
+print(json.dumps({"home":homes[0]["path"] if homes else "/vol1/","homes":homes},ensure_ascii=False))
+' 2>/dev/null)" || BHOME_BODY='{"home":"/vol1/","homes":[]}'
+      json_raw "$BHOME_BODY"
+      exit 0
+      ;;
     listdir)
       D="$(check_path "$(get_param dir)")" || D=""
       if [ -z "$D" ] || [ ! -d "$D" ]; then
@@ -459,6 +571,25 @@ except Exception: pass
 print(json.dumps({"ok":True,"dir":p,"kind":"img","dirs":dirs,"files":files},ensure_ascii=False))
 ' "$D" 2>/dev/null)" || LJ='{"ok":false,"msg":"读取目录失败"}'
       json_raw "$LJ"
+      exit 0
+      ;;
+
+    fullimg)
+      # v1.2.26: 输出 4K 原图供新窗口查看/长按保存（手机/平板 WebView 通用）
+      F="$(sanitize "$(get_param file)")"
+      if printf '%s' "$F" | grep -qE '^bing-[0-9]{8}\.jpg$' && [ -f "$WALL_DIR/$F" ]; then
+        TITLE=""
+        [ -f "$WALL_DIR/$F.meta" ] && TITLE="$(cut -f1 "$WALL_DIR/$F.meta" 2>/dev/null | head -1)"
+        [ -z "$TITLE" ] && TITLE="${F%.jpg}"
+        TITLE="$(printf '%s' "$TITLE" | tr -d '\r\n\t/\\:"' | python3 -c 'import sys;print(sys.stdin.read().strip()[:80])' 2>/dev/null)"
+        SAFE="$(printf '%s' "$TITLE" | sed 's/[^A-Za-z0-9._-]/_/g')"
+        ENC="$(python3 -c 'import sys,urllib.parse;print(urllib.parse.quote(sys.argv[1]))' "$TITLE" 2>/dev/null)"
+        [ -z "$SAFE" ] && SAFE="bing-wallpaper"
+        printf 'Content-Type: image/jpeg\r\nContent-Disposition: inline; filename="%s.jpg"; filename*=UTF-8\x27\x27%s.jpg\r\nCache-Control: max-age=86400\r\n\r\n' "$SAFE" "$ENC"
+        cat "$WALL_DIR/$F"
+        exit 0
+      fi
+      printf 'Status: 404\r\nContent-Type: text/plain\r\n\r\nnot found'
       exit 0
       ;;
 
@@ -493,6 +624,30 @@ print(json.dumps({"ok":True,"dir":p,"kind":"img","dirs":dirs,"files":files},ensu
       # 生成失败（ffmpeg 不可用 / 解码超时 / 非图片）：用占位图，绝不回退原图（避免大图当缩略图拖慢页面、甚至撑爆请求）
       printf 'Content-Type: image/svg+xml; charset=utf-8\r\nCache-Control: max-age=60\r\n\r\n'
       printf '%s' '<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180" viewBox="0 0 320 180"><rect width="320" height="180" fill="#e5e5ea"/><circle cx="160" cy="90" r="26" fill="#8e8e93"/><path d="M153 77l23 13-23 13z" fill="#fff"/></svg>'
+      exit 0
+      ;;
+
+    curthumb_small)
+      # v1.2.18: 首屏「当前壁纸」预览图（800px，约70KB）。
+      # 旧版首屏直接输出桌面大图(300~500KB)且 no-cache + 时间戳，每次打开都重传，
+      # 是设置页加载慢的主因。大图只在桌面渲染/屏保端按需加载。
+      CSRC=""
+      [ -s "$APPLIED_DIR/desktop.jpg" ] && CSRC="$APPLIED_DIR/desktop.jpg"
+      [ -z "$CSRC" ] && [ -s "$APPLIED_DIR/bing.jpg" ] && CSRC="$APPLIED_DIR/bing.jpg"
+      if [ -n "$CSRC" ]; then
+        mkdir -p "$THUMB_DIR" 2>/dev/null
+        CKEY="v18_$(stat -c '%Y_%s' "$CSRC" 2>/dev/null | tr -d '\r\n')"
+        CTH="$THUMB_DIR/cur-$CKEY.jpg"
+        if [ ! -s "$CTH" ] && [ -n "$FFMPEG" ]; then
+          "$FFMPEG" -y -hide_banner -loglevel error -i "$CSRC" -vf "scale=800:-2" -q:v 4 "$CTH" >/dev/null 2>&1
+        fi
+        if [ -s "$CTH" ]; then
+          printf 'Content-Type: image/jpeg\r\nCache-Control: public, max-age=86400\r\n\r\n'; cat "$CTH"; exit 0
+        fi
+      fi
+      # 兜底回退到旧的大图端点行为
+      printf 'Content-Type: image/jpeg\r\nCache-Control: no-cache\r\n\r\n'
+      [ -n "$CSRC" ] && cat "$CSRC"
       exit 0
       ;;
 
@@ -552,11 +707,17 @@ print(json.dumps({"ok":True,"dir":p,"kind":"img","dirs":dirs,"files":files},ensu
       ;;
 
     logs)
-      LOGJSON="$(python3 -c '
-import json
+      LOGJSON="$(DATA_DIR="$DATA_DIR" python3 -c '
+import json,os
 t=""
 try:
-    with open("/var/log/fnos-bing-wallpaper.log", errors="replace") as f:
+    for lp in ("/var/log/fnos-bing-wallpaper.log", os.path.join(os.environ.get("DATA_DIR","/var/lib/fnos-wallpaper"),"app.log")):
+        try:
+            with open(lp, errors="replace") as f:
+                t="".join(f.read().splitlines(True)[-200:])
+            break
+        except Exception:
+            continue
         t="".join(f.read().splitlines(True)[-200:])
 except Exception:
     t=""
@@ -636,7 +797,7 @@ header() { echo "Content-Type: text/html; charset=utf-8"; echo ""; }
 NAS="$(hostname 2>/dev/null || echo NAS)"
 BA="1";  [ -f "$DATA_DIR/bing_auto" ]       && BA="$(cat "$DATA_DIR/bing_auto" 2>/dev/null)";       case "$BA" in 1) ;; *) BA=0 ;; esac
 ROTATE="0"; [ -f "$DATA_DIR/rotate" ]        && ROTATE="$(cat "$DATA_DIR/rotate" 2>/dev/null)";      case "$ROTATE" in 1) ;; *) ROTATE=0 ;; esac
-RINT="30"; [ -f "$DATA_DIR/rotate_interval" ] && RINT="$(cat "$DATA_DIR/rotate_interval" 2>/dev/null)"; case "$RINT" in 0.5|1|5|15|30|60|120|240) ;; *) RINT=30 ;; esac
+RINT="5"; [ -f "$DATA_DIR/rotate_interval" ] && RINT="$(cat "$DATA_DIR/rotate_interval" 2>/dev/null)"; case "$RINT" in 0.5|1|5|15|30|60|120|240) ;; *) RINT=5 ;; esac
 MERGE="0"; [ -f "$DATA_DIR/merge" ] && MERGE="$(cat "$DATA_DIR/merge" 2>/dev/null)"; case "$MERGE" in 1) ;; *) MERGE=0 ;; esac
 SS_ON="0";   [ -f "$DATA_DIR/ss_on" ]    && SS_ON="$(cat "$DATA_DIR/ss_on" 2>/dev/null)";    case "$SS_ON" in 1) ;; *) SS_ON=0 ;; esac
 SS_DELAY="5";[ -f "$DATA_DIR/ss_delay" ] && SS_DELAY="$(cat "$DATA_DIR/ss_delay" 2>/dev/null)"; case "$SS_DELAY" in 1|5|10|20|30) ;; *) SS_DELAY=5 ;; esac
@@ -644,6 +805,7 @@ WEATHER_ON="1"; [ -f "$DATA_DIR/weather_on" ] && WEATHER_ON="$(cat "$DATA_DIR/we
 WEATHER_CITY=""; [ -f "$DATA_DIR/weather_city" ] && WEATHER_CITY="$(cat "$DATA_DIR/weather_city" 2>/dev/null | tr -d '\n\r')"
 WEATHER_CITY_ESC="$(printf '%s' "$WEATHER_CITY" | python3 -c 'import sys,html;print(html.escape(sys.stdin.read(),quote=True))')"
 WEATHER_CITY_JS="$(printf '%s' "$WEATHER_CITY" | python3 -c 'import sys,json;print(json.dumps(sys.stdin.read())[1:-1])')"
+
 CUR_SRC="";  [ -f "$DATA_DIR/applied_src" ]    && CUR_SRC="$(cat "$DATA_DIR/applied_src" 2>/dev/null)"
 CUR_DETAIL=""; [ -f "$DATA_DIR/applied_detail" ] && CUR_DETAIL="$(cat "$DATA_DIR/applied_detail" 2>/dev/null)"
 BSEL=""; [ -f "$DATA_DIR/bing_selected" ] && BSEL="$(cat "$DATA_DIR/bing_selected" 2>/dev/null)"
@@ -671,6 +833,7 @@ if [ -d "$WALL_DIR" ]; then
     BING_HTML="$BING_HTML
     <div class=\"bcard$cur\" onclick=\"chooseBing('$f')\">
       <img src=\"?action=thumb&file=$f\" alt=\"$title\" loading=\"lazy\">
+      <a class=\"dlbtn\" href=\"?action=fullimg&file=$f\" target=\"_blank\" onclick=\"event.stopPropagation()\" title=\"点击下载 4K 原图\">⤓</a>
       <div class=\"bcap\"><div class=\"bt\">$title</div><div class=\"bd\">$desc</div></div>
     </div>"
   done
@@ -764,7 +927,8 @@ for sd in 1 5 10 20 30; do
   SS_DELAY_OPTIONS="$SS_DELAY_OPTIONS<option value=\"$sd\"$sel>$lab</option>"
 done
 WEATHER_CHK=""; [ "$WEATHER_ON" = "1" ] && WEATHER_CHK="checked"
-CUR_IMG="?action=curthumb&t=$(date +%s)"
+WPVER="$(stat -c '%Y_%s' "$APPLIED_DIR/desktop.jpg" 2>/dev/null || echo 0)"
+CUR_IMG="?action=curthumb_small&v=$WPVER"
 
 # ---------- 页面 ----------
 header
@@ -794,6 +958,7 @@ cat <<HTMLPAGE
   .sec-title{margin:24px 16px 8px;font-size:20px;font-weight:700;letter-spacing:-.3px}
   .cap{font-size:13px;color:var(--sec);padding:2px 16px 12px;line-height:1.45}
   .card{background:var(--card);border-radius:12px;overflow:hidden;margin-bottom:8px}
+  .card.noclip{overflow:visible} /* 允许天气城市候选下拉超出卡片底边，不被裁切 */
   .row{display:flex;align-items:center;justify-content:space-between;gap:12px;
        min-height:48px;padding:9px 16px;position:relative}
   .row+.row::after{content:"";position:absolute;left:16px;right:0;top:0;
@@ -821,7 +986,8 @@ cat <<HTMLPAGE
   /* 天气城市：整行左对齐输入框（不再右对齐+限宽，消除框内左侧大片空白）+ 候选下拉 */
   input.txtin.cityin{width:100%;max-width:none;text-align:left;display:block}
   .citywrap{position:relative;padding:0 16px 10px}
-  .citydd{display:none;z-index:50;background:var(--card);border:1px solid var(--sep);
+  .citydd{display:none;position:absolute;left:16px;right:16px;top:calc(100% - 6px);z-index:50;
+       background:var(--card);border:1px solid var(--sep);
        border-radius:10px;overflow:hidden;box-shadow:0 10px 28px rgba(0,0,0,.28);
        max-height:240px;overflow-y:auto}
   .citydd .it{display:flex;align-items:center;gap:8px;padding:9px 12px;font-size:14px;cursor:pointer;border-bottom:1px solid var(--sep)}
@@ -879,11 +1045,26 @@ cat <<HTMLPAGE
   .alert .ab + .ab{border-left:.5px solid var(--sep)}
   .alert .ab.strong{font-weight:600}
   .alert .ab.danger{color:var(--red)}
-  #dirMask{z-index:10}
-  .dirPanel{width:min(560px,94vw);max-height:74vh;background:var(--card);border-radius:14px;
-       overflow:hidden;display:flex;flex-direction:column;box-shadow:0 10px 40px rgba(0,0,0,.3)}
+  /* 来源选择与 NAS 目录面板：紧贴「添加照片…」卡片下方弹出，不做居中浮层 */
+  .srcwrap{position:relative;z-index:9}
+  #srcMask,#dirMask{position:fixed;inset:0;background:transparent;display:none;z-index:8;padding:0}
+  #srcMask.show,#dirMask.show{display:block}
+  .srcpop{display:none;position:absolute;left:0;right:0;top:calc(100% + 6px);
+       background:var(--card);border:1px solid var(--sep);border-radius:12px;overflow:hidden;
+       box-shadow:0 10px 28px rgba(0,0,0,.28)}
+  .srcpop.show{display:block}
+  .srcpop .opt{text-align:center;padding:15px 12px;font-size:16px;color:var(--blue);cursor:pointer}
+  .srcpop .opt+.opt{border-top:.5px solid var(--sep)}
+  .srcpop .opt:active{background:var(--fill)}
+  .dirPanel{display:none;position:absolute;left:0;right:0;top:calc(100% + 6px);width:auto;max-height:74vh;
+       background:var(--card);border:1px solid var(--sep);border-radius:12px;
+       overflow:hidden;flex-direction:column;box-shadow:0 10px 28px rgba(0,0,0,.28)}
+  .dirPanel.show{display:flex}
   .dirPanel .t{padding:14px 16px 6px;font-size:16px;font-weight:600}
   .dirPanel .path{padding:0 16px 8px;font-size:12px;color:var(--sec);word-break:break-all}
+  .dirHomes{display:flex;gap:6px;flex-wrap:wrap;padding:8px 12px;border-top:.5px solid var(--sep)}
+  .dirHomes button{border:0;background:var(--fill);color:var(--text);padding:6px 11px;border-radius:8px;font-size:13px;cursor:pointer;font-family:inherit}
+  .dirHomes button.cur{background:var(--blue);color:#fff}
   .dirList{flex:1;overflow-y:auto;border-top:.5px solid var(--sep);min-height:220px}
   .dirList .diritem{display:flex;align-items:center;gap:10px;padding:11px 16px;cursor:pointer;
        border-bottom:.5px solid var(--sep);font-size:15px}
@@ -945,6 +1126,9 @@ cat <<HTMLPAGE
   .bcard .bt{font-size:13px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-shadow:0 1px 3px rgba(0,0,0,.6)}
   .bcard .bd{font-size:11px;opacity:.9;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px;text-shadow:0 1px 3px rgba(0,0,0,.6)}
   .bcard.auto .bt{font-size:15px}
+  .bcard .dlbtn{position:absolute;top:6px;right:7px;width:26px;height:26px;border-radius:50%;
+    background:rgba(0,0,0,.55);color:#fff;text-decoration:none;font-size:16px;line-height:26px;
+    text-align:center;backdrop-filter:blur(4px)}
   .bcard .badge{position:absolute;top:6px;left:6px;background:rgba(0,0,0,.55);color:#fff;font-size:11px;
        padding:2px 7px;border-radius:8px;font-weight:600}
   .pcard{position:relative;border-radius:12px;overflow:hidden;background:var(--fill);cursor:pointer;aspect-ratio:16/9}
@@ -957,9 +1141,10 @@ cat <<HTMLPAGE
        background:rgba(0,0,0,.6);color:#fff;font-size:15px;line-height:18px;text-align:center;cursor:pointer;padding:0}
   .pcard .del:active{background:var(--red)}
 </style>
+<script src="?action=citygeojs"></script>
 </head>
 <body>
-<div class="wrap" id="wrap" data-ba="$BA">
+<div class="wrap" id="wrap" data-ba="$BA" data-wpver="$WPVER">
   <h1>当前壁纸</h1>
   <div class="sub">NAS：<span id="nasName">$NAS</span></div>
 
@@ -974,9 +1159,25 @@ cat <<HTMLPAGE
   <div class="grid2" id="bingThumbs">$BING_AUTO_HTML$BING_HTML</div>
 
   <div class="sec-title">我的照片</div>
-  <div class="card">
-    <div class="row tappable" onclick="showSrc()">
-      <span class="lbl">添加照片…</span><span class="val" id="cntImg">$PHOTO_N 张</span>
+  <div class="srcwrap">
+    <div class="card">
+      <div class="row tappable" onclick="showSrc()">
+        <span class="lbl">添加照片…</span><span class="val" id="cntImg">$PHOTO_N 张</span>
+      </div>
+    </div>
+    <div class="srcpop" id="srcPop">
+      <div class="opt" onclick="hideSrc();pickFromNAS()">从 NAS 选择照片</div>
+      <div class="opt" onclick="hideSrc();pickLocal()">电脑/手机的图片</div>
+    </div>
+    <div class="dirPanel" id="dirPanel">
+      <div class="t" id="dirTitle">添加照片</div>
+      <div class="path" id="dirPath"></div>
+      <div class="dirHomes" id="dirHomes"></div>
+      <div class="dirList" id="dirList"><div class="empty">加载中…</div></div>
+      <div class="dirBtns">
+        <button class="ab" onclick="hideBrowse()">取消</button>
+        <button class="ab strong" id="dirUseBtn" onclick="dirConfirm()">加入</button>
+      </div>
     </div>
   </div>
   <div class="grid2" id="photoThumbs">$PHOTO_HTML</div>
@@ -987,7 +1188,7 @@ cat <<HTMLPAGE
       <span class="lbl">自动轮换</span>
       <label class="switch"><input type="checkbox" id="rotateSw" $ROT_CHK onchange="onRotateToggle(this)"><span class="knob"></span></label>
     </div>
-    <div class="cap">后台自动切换桌面壁纸（每日精选 / 我的照片）</div>
+    <div class="cap">后台自动切换桌面壁纸（每日精选 / 我的照片），最快 30 秒，带淡入淡出过渡。点选某张会立即切换过去，到点仍继续轮换；关闭开关才会停留在这张</div>
     <div class="row" id="rotOptsRow" $([ "$ROTATE" = "0" ] && echo 'style="display:none"')>
       <span class="lbl">轮播间隔</span>
       <select id="intervalSel" onchange="onIntervalChange(this)">$INTERVAL_OPTIONS</select>
@@ -1000,7 +1201,7 @@ cat <<HTMLPAGE
   </div>
 
   <div class="sec-title">屏幕保护</div>
-  <div class="card">
+  <div class="card noclip">
     <div class="row">
       <span class="lbl">屏幕保护程序</span>
       <label class="switch"><input type="checkbox" id="ssSw" $SS_CHK onchange="onSsToggle(this)"><span class="knob"></span></label>
@@ -1054,24 +1255,8 @@ cat <<HTMLPAGE
   </div>
 </div>
 
-<div class="mask" id="dirMask">
-  <div class="dirPanel">
-    <div class="t" id="dirTitle">添加照片</div>
-    <div class="path" id="dirPath"></div>
-    <div class="dirList" id="dirList"><div class="empty">加载中…</div></div>
-    <div class="dirBtns">
-      <button class="ab" onclick="hideBrowse()">取消</button>
-      <button class="ab strong" id="dirUseBtn" onclick="dirConfirm()">加入</button>
-    </div>
-  </div>
-</div>
-
-<div class="mask" id="srcMask">
-  <div style="width:min(320px,90vw);background:var(--card);border-radius:14px;overflow:hidden">
-    <div onclick="hideSrc();openBrowse()" style="text-align:center;padding:15px 12px;font-size:16px;color:var(--blue);cursor:pointer">NAS里的图片</div>
-    <div onclick="hideSrc();pickLocal()" style="text-align:center;padding:15px 12px;font-size:16px;color:var(--blue);cursor:pointer;border-top:.5px solid var(--sep)">电脑/手机的图片</div>
-  </div>
-</div>
+<div id="dirMask"></div>
+<div id="srcMask"></div>
 <input type="file" id="localFiles" accept="image/*" multiple style="display:none" onchange="uploadLocal(this)">
 
 <div id="logLayer">
@@ -1087,7 +1272,7 @@ cat <<HTMLPAGE
 <div id="busyLayer">
   <div class="box">
     <div class="bt" id="busyT">正在更新壁纸</div>
-    <div class="bd" id="busyD">飞牛正在重启网页服务，连接会短暂中断，请勿关闭页面。</div>
+    <div class="bd" id="busyD">飞牛正在更新壁纸，请稍候，请勿关闭页面。</div>
     <div class="bs" id="busyS">请稍候…</div>
   </div>
 </div>
@@ -1100,7 +1285,19 @@ var CUR_SS_DELAY="$SS_DELAY";
 var CUR_WEATHER_ON="$WEATHER_ON";
 var CUR_WEATHER_CITY="$WEATHER_CITY_JS";
 var pendingOk=null;
-function api(qs){return fetch('?'+qs).then(function(r){return r.json();});}
+function api(qs){
+  // v1.2.21: 首次交互时上报浏览器屏幕信息，让后端按实际屏幕选壁纸分辨率。
+  // 普通用户无需手动改任何参数；后台定时任务也读这份缓存值。
+  if(!window.__screenReported){
+    window.__screenReported=1;
+    var sw=Math.max(window.screen.width||0, window.innerWidth||0);
+    var dpr=window.devicePixelRatio||1;
+    // 上限 2560：4K 渐进式 1.3-1.8MB，远程访问加载太慢；2560 清晰度足够且快
+    var eff=Math.min(2560,Math.max(960,Math.round(sw*(dpr>3?2:dpr))));
+    try{ fetch('?action=report_screen&ajax=1&w='+eff).catch(function(){}); }catch(e){}
+  }
+  return fetch('?'+qs).then(function(r){return r.json();});
+}
 var toastTimer=null;
 function toast(msg){
   var el=document.getElementById('toast');
@@ -1125,75 +1322,209 @@ document.getElementById('alertOk').addEventListener('click',function(){
 document.getElementById('mask').addEventListener('click',function(e){
   if(e.target===this)hideConfirm();
 });
-async function refreshPage(){
+async function refreshPage(force){
+  // v1.2.20: force=true 走整页重绘（增删照片/开关变化时用）；
+  // 默认走局部更新（选壁纸时用），避免所有缩略图重新加载闪灰底。
+  if(force){
+    try{
+      var h=await (await fetch('?t='+Date.now())).text();
+      var d2=new DOMParser().parseFromString(h,'text/html');
+      var n2=d2.getElementById('wrap');
+      if(n2){
+        document.getElementById('wrap').replaceWith(n2);
+        var w2=document.getElementById('wrap');
+        if(w2&&w2.getAttribute('data-ba')!=null)CUR_BA=w2.getAttribute('data-ba');
+      }
+    }catch(e){}
+    return;
+  }
+  // v1.2.20: 不再整页 replaceWith —— 那会销毁重建所有 img 节点，
+  // 导致每日精选/我的照片缩略图一起重新加载、闪灰底。
+  // 改为只更新「会变化的部分」：当前壁纸预览、选中高亮、开关状态、状态文字。
   try{
     var html=await (await fetch('?t='+Date.now())).text();
     var doc=new DOMParser().parseFromString(html,'text/html');
     var nw=doc.getElementById('wrap');
-    if(nw){
-      document.getElementById('wrap').replaceWith(nw);
-      var w2=document.getElementById('wrap');
-      if(w2&&w2.getAttribute('data-ba')!=null)CUR_BA=w2.getAttribute('data-ba');
+    if(!nw) return;
+    var wrap=document.getElementById('wrap');
+    if(wrap&&nw.getAttribute('data-ba')!=null){
+      if(wrap.getAttribute('data-ba')!==nw.getAttribute('data-ba')){
+        wrap.setAttribute('data-ba',nw.getAttribute('data-ba'));
+        CUR_BA=nw.getAttribute('data-ba');
+      }
+      if(nw.getAttribute('data-wpver')!=null) wrap.setAttribute('data-wpver',nw.getAttribute('data-wpver'));
     }
-    // 整页重绘后立刻刷新顶部「当前壁纸」预览，避免手动点选后卡片长时间不更新（无需强制刷新网页）
+    // 1) 当前壁纸预览：src 只在版本号变化时更新（避免重复加载）
     var ci=document.getElementById('curImg');
-    if(ci){ ci.style.visibility='visible'; ci.src='?action=curthumb&t='+Date.now(); }
+    var pv=(wrap&&wrap.getAttribute('data-wpver'))||'0';
+    var want='?action=curthumb_small&v='+pv;
+    if(ci){
+      if(ci.getAttribute('src')!==want) ci.src=want;
+      ci.style.visibility='visible';
+    }
+    // 2) 卡片选中高亮：只切 class，不动 img 节点
+    [['bingThumbs','.bcard'],['photoThumbs','.pcard']].forEach(function(pair){
+      var oldBox=document.getElementById(pair[0]), newBox=nw.querySelector('#'+pair[0]);
+      if(!oldBox||!newBox) return;
+      var oldCards=oldBox.querySelectorAll(pair[1]);
+      var newCards=newBox.querySelectorAll(pair[1]);
+      if(oldCards.length!==newCards.length){
+        // 数量变化（增删照片/补齐精选）：才整体替换
+        oldBox.innerHTML=newBox.innerHTML;
+        return;
+      }
+      for(var i=0;i<oldCards.length;i++){
+        var oc=oldCards[i], nc=newCards[i];
+        if(!nc) continue;
+        // 用 onclick 里的文件名比对（bcard: chooseBing('x') / pcard: data-p）
+        var oKey=oc.getAttribute('data-p')||(oc.getAttribute('onclick')||'');
+        var nKey=nc.getAttribute('data-p')||(nc.getAttribute('onclick')||'');
+        if(oKey!==nKey){ oldBox.innerHTML=newBox.innerHTML; break; }
+        var oCur=oc.classList.contains('cur'), nCur=nc.classList.contains('cur');
+        if(oCur!==nCur) oc.classList.toggle('cur',nCur);
+      }
+    });
+    // 3) 状态文字
+    var cs=document.getElementById('curStatus'), ns=nw.querySelector('#curStatus');
+    if(cs&&ns&&cs.textContent!==ns.textContent) cs.textContent=ns.textContent;
   }catch(e){}
 }
 /* 保存轮流换与间隔（每日自动更新由自动卡 setAuto 控制；二者互斥由后端保证） */
 async function saveAll(){
+  manualPick=null;
   var ba=CUR_BA;
   var ro=document.getElementById('rotateSw').checked?1:0;
   var mg=document.getElementById('mergeSw')?(document.getElementById('mergeSw').checked?1:0):0;
-  var ri=document.getElementById('intervalSel').value;
   var sso=document.getElementById('ssSw')?(document.getElementById('ssSw').checked?1:0):0;
   var ssd=document.getElementById('ssDelaySel')?document.getElementById('ssDelaySel').value:5;
   var woe=document.getElementById('weatherSw')?(document.getElementById('weatherSw').checked?1:0):0;
   var wcity=document.getElementById('weatherCity')?encodeURIComponent((document.getElementById('weatherCity').value||'').trim()):'';
   toast('正在保存…');
   try{
+    var ri=document.getElementById('intervalSel')?document.getElementById('intervalSel').value:'30';
     var d=await api('action=save&ajax=1&bing_auto='+ba+'&rotate='+ro+'&rotate_interval='+ri+'&merge='+mg+'&ss_on='+sso+'&ss_delay='+ssd+'&weather_on='+woe+'&weather_city='+wcity);
     toast(d.msg||'已保存');
   }catch(e){toast('保存失败，请重试');}
-  refreshPage();
+  CUR_BA=String(ba);
+  refreshPage(true);
+  ensureRotSync();
 }
 function onRotateToggle(el){
-  document.getElementById('rotOptsRow').style.display=el.checked?'':'none';
-  var showMerge=el.checked && CUR_BA!==1;
+  var ro=document.getElementById('rotOptsRow'); if(ro) ro.style.display=el.checked?'':'none';
+  var showMerge=el.checked && String(CUR_BA)!=='1';
   var mr=document.getElementById('mergeRow'); if(mr) mr.style.display=showMerge?'':'none';
   var mcap=document.getElementById('mergeCap'); if(mcap) mcap.style.display=showMerge?'':'none';
+  ensureRotSync();
   saveAll();
 }
 function onMergeToggle(el){saveAll();}
 function onIntervalChange(el){saveAll();}
+/* 自动轮换开启时，后台桌面按「轮播间隔」自动切换；轻量轮询同步顶部主图与缩略图高亮。
+   改为 setTimeout 链 + 回到前台立即同步：iOS 应用内 WebView 切到桌面再切回来时定时器会被
+   挂起，原来的 setInterval 可能不再触发，表现就是"页面停在某张图、背后一直在切"。 */
+var rotSyncTimer=null;
+/* 用户手动点选期间的「高亮锁」：点选后立即把高亮跳到目标卡片并锁住，
+   直到后端真正应用完成、refreshPage 同步完才解锁。否则 3 秒轮询会拿
+   到尚未更新的 curstate，把高亮框又弹回旧图（反复横跳）。 */
+var manualPick=null, manualPickUntil=0;
+function syncRotationState(){
+  if(manualPick && Date.now()<manualPickUntil) return;
+  try{
+    api('action=curstate&ajax=1&_='+Date.now()).then(function(d){
+      if(!d||!d.ok) return;
+      if(manualPick && Date.now()<manualPickUntil) return;
+      var wrap=document.getElementById('wrap');
+      var pv=String(d.wpver||'0');
+      if(wrap&&wrap.getAttribute('data-wpver')!==pv){
+        wrap.setAttribute('data-wpver',pv);
+        var ci=document.getElementById('curImg');
+        if(ci){ ci.src='?action=curthumb_small&v='+pv; ci.style.visibility='visible'; }
+      }
+      var src=String(d.src||''), det=String(d.detail||'');
+      document.querySelectorAll('#bingThumbs .bcard').forEach(function(c){
+        var m=(c.getAttribute('onclick')||'').match(/chooseBing\('([^']+)'\)/);
+        c.classList.toggle('cur',src==='bing'&&!!m&&m[1]===det&&String(CUR_BA)!=='1');
+      });
+      document.querySelectorAll('#photoThumbs .pcard').forEach(function(c){
+        var enc=c.getAttribute('data-p')||'';
+        var p=enc;try{p=decodeURIComponent(enc);}catch(e){}
+        c.classList.toggle('cur',src==='photo'&&(p===det||enc===det));
+      });
+    }).catch(function(){});
+  }catch(e){}
+}
+function scheduleRotSync(){
+  if(rotSyncTimer) clearTimeout(rotSyncTimer);
+  rotSyncTimer=setTimeout(function(){
+    rotSyncTimer=null;
+    var sw=document.getElementById('rotateSw');
+    if(!sw||!sw.checked) return;
+    syncRotationState();
+    scheduleRotSync();
+  },3000);
+}
+function ensureRotSync(){
+  var sw=document.getElementById('rotateSw');
+  if(sw&&sw.checked){
+    if(!rotSyncTimer){ syncRotationState(); scheduleRotSync(); }
+  }else if(rotSyncTimer){ clearTimeout(rotSyncTimer); rotSyncTimer=null; }
+}
+document.addEventListener('visibilitychange',function(){
+  if(document.hidden) return;
+  syncRotationState();
+  var sw=document.getElementById('rotateSw');
+  if(sw&&sw.checked&&!rotSyncTimer) scheduleRotSync();
+});
+window.addEventListener('focus',function(){ syncRotationState(); });
+window.addEventListener('pageshow',function(){ syncRotationState(); });
 /* 点选某张 Bing 壁纸：固定该图并暂停自动更新 */
+/* v1.2.22: 乐观更新——点击后立即把高亮框移到目标卡片，不等后端转码/DB 完成。
+   后端慢慢处理，用户刷新桌面时才看到新壁纸，所以高亮先行没有副作用。
+   失败时回滚高亮并提示。 */
+function markSelected(kind,key){
+  manualPick={kind:kind,key:key};
+  manualPickUntil=Date.now()+30000; /* 兜底解锁，避免异常时长期锁死 */
+  var sel=kind==='bing'?'.bcard':'.pcard';
+  document.querySelectorAll(sel).forEach(function(c){
+    var k=kind==='bing'?(c.getAttribute('onclick')||''):(c.getAttribute('data-p')||'');
+    c.classList.toggle('cur',k===key);
+  });
+}
 async function chooseBing(file){
+  markSelected('bing',"chooseBing('"+file+"')");  // 高亮立即跳转并锁定
   toast('正在应用…');
   try{ var d=await api('action=apply&file='+file+'&ajax=1'); toast(d.msg||'已应用'); }
-  catch(e){ toast('应用失败，请重试'); }
-  refreshPage();
+  catch(e){ manualPick=null; toast('应用失败，请重试'); refreshPage(); return; }
+  /* 通知同源桌面页立刻检测新壁纸，省掉最多 3 秒轮询等待 */
+  try{ localStorage.setItem('fnos-wp-applied', String(Date.now())); }catch(e){}
+  await refreshPage();   // 等服务端状态同步后（高亮与桌面一致）再解锁
+  manualPick=null;
 }
 /* 点选某张我的照片：设为桌面 */
 async function choosePhoto(enc){
+  markSelected('photo',enc);  // 高亮立即跳转并锁定
   toast('正在应用…');
   try{ var d=await api('action=applysrc&ajax=1&p='+enc); toast(d.msg||'已应用'); }
-  catch(e){ toast('应用失败，请重试'); }
-  refreshPage();
+  catch(e){ manualPick=null; toast('应用失败，请重试'); refreshPage(); return; }
+  try{ localStorage.setItem('fnos-wp-applied', String(Date.now())); }catch(e){}
+  await refreshPage();
+  manualPick=null;
 }
 async function removePhoto(enc){
   try{ var d=await api('action=removefile&ajax=1&p='+enc); toast(d.msg||'已移除'); }
   catch(e){ toast('移除失败'); }
-  refreshPage();
+  refreshPage(true);
 }
 /* 每日自动更新：点自动卡即开启，并关闭轮流换（互斥） */
 async function setAuto(){
   CUR_BA=1;
+  markSelected('bing',"setAuto()");  // v1.2.37: 高亮框立即移到每日自动更新卡（与其他壁纸一致）
   toast('正在开启每日自动更新…');
   try{
-    var d=await api('action=save&ajax=1&bing_auto=1&rotate=0');
+    var d=await api('action=save&ajax=1&bing_auto=1&rotate=0&force=1');
     toast(d.msg||'已开启每日自动更新');
   }catch(e){toast('操作失败，请重试');}
-  refreshPage();
+  refreshPage(true);
 }
 /* 补齐最近 7 天每日精选（后台执行，轮询状态） */
 async function doBackfill(){
@@ -1214,8 +1545,8 @@ async function doBackfill(){
   },2500);
 }
 /* ============ 屏保：覆盖整页，自动轮播「每日精选 + 我的照片」，叠加时钟（含农历） ============ */
-/* 优先挂到最外层文档（window.top）——飞牛把第三方应用放在子窗口/iframe 里，
-   普通 position:fixed 只能盖住子窗口；同域时把覆盖层插到顶层文档即可盖住整个飞牛页面。 */
+/* 优先挂到最外层文档（window.top）——系统把第三方应用放在子窗口/iframe 里，
+   普通 position:fixed 只能盖住子窗口；同域时把覆盖层插到顶层文档即可盖住整个页面。 */
 function getRootDoc(){
   try{
     if(window.top && window.top!==window && window.top.document && window.top.document.body) return window.top.document;
@@ -1249,7 +1580,7 @@ function ssEnsureLayer(){
       +'.ss-clock-inner{transition:transform 4s ease}'
       +'@keyframes clockfloat{0%{transform:translate(0,0)}25%{transform:translate(9px,7px)}50%{transform:translate(-7px,11px)}75%{transform:translate(-11px,-5px)}100%{transform:translate(0,0)}}'
       +'.ss-weather{font-size:clamp(14px,3vw,22px);opacity:.92;line-height:1.32;margin:10px 0 0;white-space:normal}'
-      +'.ss-date{font-size:clamp(14px,3vw,22px);opacity:.92;line-height:1.32;margin:0 auto 8px;white-space:normal}'
+      +'.ss-date{font-size:clamp(12px,2.6vw,20px);opacity:.92;line-height:1.32;margin:0 auto 8px;white-space:nowrap}'
       +'.ss-time{font-size:clamp(40px,12vw,108px);font-weight:700;line-height:1.04;letter-spacing:2px;'
       +'font-variant-numeric:tabular-nums;white-space:nowrap;margin:0 auto}'
       +'.ss-hint{position:absolute;bottom:26px;left:0;right:0;text-align:center;color:rgba(255,255,255,.55);'
@@ -1336,8 +1667,7 @@ function ssTick(){
     ssState.date.textContent=now.toLocaleDateString('en',{year:'numeric',month:'long',day:'numeric',weekday:'long'});
     ssState.time.textContent=now.toLocaleTimeString('en',{hour:'2-digit',minute:'2-digit',hour12:false});
   }
-  /* 约束日期行宽度不超过时间宽度（窄屏自动换行，仍不超出时间两侧） */
-  if(ssState.time.offsetWidth) ssState.date.style.maxWidth=ssState.time.offsetWidth+'px';
+
 }
 function ssSetCaption(item){
   // 仅「每日精选（Bing）」显示说明文字，我的照片不显示字幕；标题（capT）按用户要求不再显示
@@ -1410,19 +1740,146 @@ function ssWMO(code, zh){
 function ssCityName(lat,lon,fallback){
   var lang=ssIsZh()?'zh':'en';
   var u='https://api.bigdatacloud.net/data/reverse-geocode-client?latitude='+lat+'&longitude='+lon+'&localityLanguage='+lang;
-  return fetch(u).then(function(r){return r.json();}).then(function(j){
+  return ssFetchJson(u,8000).then(function(j){
     var c=(j.city||j.locality||j.principalSubdivision||'').replace(/市$/,'');
     return c||fallback||'';
   }).catch(function(){ return fallback||''; });
 }
-/* 城市名 → 经纬度（Open-Meteo 地理编码，免密钥、支持中文、可 CORS） */
+/* 带超时的 JSON fetch，避免公网接口卡住屏保天气 */
+function ssFetchJson(url,ms){
+  var ctl=(typeof AbortController!=='undefined')?new AbortController():null;
+  var t=setTimeout(function(){ if(ctl) ctl.abort(); }, ms||9000);
+  return fetch(url, ctl?{signal:ctl.signal}:undefined).then(
+    function(r){ clearTimeout(t); return r.json(); },
+    function(e){ clearTimeout(t); throw e; }
+  );
+}
+/* 中文地名归一化：去掉常见行政区划后缀，兼容「厦门」「厦门市」「大理白族自治州」等写法 */
+function ssGeoNorm(s){
+  return String(s||'').trim().replace(/\s+/g,'')
+    .replace(/(维吾尔自治区|壮族自治区|回族自治区|自治区|特别行政区|自治州|地区|自治县|市辖区|市|县|区|旗|省|盟)$/,'');
+}
+/* 热门城市：拼音首字母歧义（如 sh/cd/qz）时优先推荐常用地级市 */
+var SS_HOT_CITY='北京 上海 广州 深圳 成都 杭州 重庆 武汉 西安 南京 苏州 天津 长沙 青岛 厦门 泉州 郑州 济南 合肥 福州 昆明 大连 宁波 无锡 沈阳 哈尔滨 长春 石家庄 太原 南昌 贵阳 南宁 海口 兰州 乌鲁木齐 呼和浩特 拉萨 三亚 桂林 大理 丽江 张家界 黄山 九寨沟 香港 澳门 台北 高雄';
+/* 打分：中文按地名匹配，拼音按全拼/首字母匹配；地级市优先于同名区县 */
+function ssGeoScore(r,key,isPy){
+  var s=0;
+  if(isPy){
+    var py=r[5]||'', ab=r[6]||'';
+    if(py===key) s=100;
+    else if(py.indexOf(key)===0) s=88-Math.min(py.length-key.length,20);
+    else if(ab===key) s=90;
+    else if(ab.indexOf(key)===0) s=65-Math.min(ab.length-key.length,10);
+    else if(py.indexOf(key)>=0) s=40;
+  }else{
+    var nm=r[0];
+    if(nm===key) s=100;
+    else if(nm.indexOf(key)===0) s=80-Math.min(nm.length-key.length,20);
+    else if(key.indexOf(nm)===0) s=60-Math.min(key.length-nm.length,20);
+    else if(nm.indexOf(key)>=0) s=40;
+  }
+  if(!s) return 0;
+  if(r[4]===0||/^(北京|上海|天津|重庆)$/.test(r[1])) s+=12;
+  var hi=SS_HOT_CITY.indexOf(r[0]);
+  if(hi>=0) s+=12+Math.max(0,25-hi/2); // 常用城市按热度排序，消除 sh/cd 等首字母歧义
+  return s;
+}
+function ssGeoDisp(nm){ return String(nm||'').replace(/(傣族|族|傣)$/,''); }
+/* 内置中国行政区划表查表（优先，零密钥零网络；覆盖全国 31 省市区县及港澳台主要城市，支持中文/全拼/首字母） */
+function ssGeoLocal(q){
+  if(typeof CITY_GEO==='undefined'||!CITY_GEO||!q) return null;
+  var raw=String(q).trim().replace(/\s+/g,'');
+  var isPy=/^[a-z]+$/i.test(raw);
+  var key=isPy?raw.toLowerCase():ssGeoNorm(raw);
+  if(!key) return null;
+  var prov='';
+  if(!isPy){
+    for(var i=0;i<CITY_GEO.length;i++){
+      var p=CITY_GEO[i][1], pn=ssGeoNorm(p);
+      if(!pn||pn.length<2) continue;
+      if(raw.indexOf(p)===0){
+        prov=p; key=ssGeoNorm(raw.slice(p.length).replace(/^(省|市|自治区|特别行政区)/,'')); break;
+      }
+      if(raw.indexOf(pn)===0){
+        prov=p; key=ssGeoNorm(raw.slice(pn.length).replace(/^(省|市|自治区|特别行政区)/,'')); break;
+      }
+      if(raw.slice(-p.length)===p){ prov=p; key=ssGeoNorm(raw.slice(0,-p.length)); break; }
+      if(raw.slice(-pn.length)===pn){ prov=p; key=ssGeoNorm(raw.slice(0,-pn.length).replace(/省$/,'')); break; }
+    }
+    if(!key) key=ssGeoNorm(raw);
+  }
+  function pick(withProv){
+    var best=null,bs=-1;
+    for(var k=0;k<CITY_GEO.length;k++){
+      var r=CITY_GEO[k];
+      if(withProv&&r[1]!==withProv) continue;
+      var s=ssGeoScore(r,key,isPy);
+      if(!s) continue;
+      if(prov&&r[1]===prov) s+=20;
+      if(s>bs){ bs=s; best=r; }
+    }
+    return best;
+  }
+  var r=pick(prov)||pick('');
+  return r?{lat:r[2],lon:r[3],name:ssGeoDisp(r[0]),prov:r[1]}:null;
+}
+/* 内置表联想候选（用于天气城市输入框下拉；中文、全拼、首字母均支持） */
+function ssGeoLocalSearch(q,limit){
+  if(typeof CITY_GEO==='undefined'||!CITY_GEO||!q) return [];
+  var raw=String(q).trim().replace(/\s+/g,'');
+  var isPy=/^[a-z]+$/i.test(raw);
+  var key=isPy?raw.toLowerCase():ssGeoNorm(raw);
+  if(!key) return [];
+  var out=[], seen={}, list=[];
+  for(var i=0;i<CITY_GEO.length;i++){
+    var r=CITY_GEO[i], s=ssGeoScore(r,key,isPy);
+    if(s) list.push({r:r,s:s});
+  }
+  list.sort(function(a,b){return b.s-a.s;});
+  for(var j=0;j<list.length&&out.length<(limit||8);j++){
+    var rr=list[j].r, k=rr[0]+'|'+rr[1];
+    if(seen[k]) continue;
+    seen[k]=1;
+    out.push({name:ssGeoDisp(rr[0]), admin1:isPy?(rr[1]+' · '+rr[5]):rr[1], country:'中国'});
+  }
+  if(!out.length){
+    var hit=ssGeoLocal(q);
+    if(hit) out.push({name:hit.name,admin1:hit.prov,country:'中国'});
+  }
+  return out;
+}
+/* 内置表未命中时的远程兜底：补「市/县」多次查询 + CN 优先 + 人口/行政区排序 */
+function ssGeoRemote(city){
+  var base=ssGeoNorm(city)||String(city||'').trim();
+  var variants=[],urls=[];
+  function add(v){ if(v&&variants.indexOf(v)<0) variants.push(v); }
+  add(String(city||'').trim()); add(base+'市'); add(base+'县');
+  variants.slice(0,3).forEach(function(v){
+    urls.push('https://geocoding-api.open-meteo.com/v1/search?name='+encodeURIComponent(v)+'&count=10&language=zh&format=json');
+  });
+  return Promise.all(urls.map(function(u){ return ssFetchJson(u,8000).catch(function(){return null;}); }))
+    .then(function(arr){
+      var seen={},uniq=[];
+      arr.forEach(function(j){
+        (j&&j.results?j.results:[]).forEach(function(r){ if(!seen[r.id]){seen[r.id]=1;uniq.push(r);} });
+      });
+      var key=ssGeoNorm(base), best=null, bs=-1e9;
+      uniq.forEach(function(r){
+        var s=0,n=ssGeoNorm(r.name);
+        if(r.country_code==='CN') s+=50;
+        if(n===key) s+=100;
+        else if(n.indexOf(key)===0||key.indexOf(n)===0) s+=40;
+        if(/^PPL/.test(r.feature_code||'')) s+=15;
+        if(r.population) s+=Math.min(Math.log10(r.population)*8,60);
+        if(s>bs){ bs=s; best=r; }
+      });
+      return best?{lat:best.latitude,lon:best.longitude,name:best.name,prov:best.admin1||''}:null;
+    });
+}
 function ssGeocodeCity(city){
-  var u='https://geocoding-api.open-meteo.com/v1/search?name='+encodeURIComponent(city)+'&count=1&language=zh&format=json';
-  return fetch(u).then(function(r){return r.json();}).then(function(j){
-    var f=j&&j.results&&j.results[0];
-    if(!f) return null;
-    return {lat:f.latitude, lon:f.longitude};
-  }).catch(function(){ return null; });
+  var local=ssGeoLocal(city);
+  if(local) return Promise.resolve(local);
+  return ssGeoRemote(city);
 }
 function ssFetchWeather(){
   if(!ssState.weather) return;
@@ -1440,7 +1897,7 @@ function ssFetchWeather(){
       if(!g){ setText(T('未找到「')+wc+T('」，请检查城市名')); return; }
       var wurl='https://api.open-meteo.com/v1/forecast?latitude='+g.lat+'&longitude='+g.lon
         +'&current=temperature_2m,weather_code&daily=temperature_2m_min,temperature_2m_max&timezone=auto';
-      fetch(wurl).then(function(r){return r.json();}).then(function(w){
+      ssFetchJson(wurl,9000).then(function(w){
         var cur=w.current&&w.current.temperature_2m;
         var code=w.current&&w.current.weather_code;
         var wx=ssWMO(code);
@@ -1448,7 +1905,7 @@ function ssFetchWeather(){
         var max=w.daily&&w.daily.temperature_2m_max&&w.daily.temperature_2m_max[0];
         var s=wx[0]+wx[1]+' ';
         if(cur!=null) s+=Math.round(cur)+'°C ';
-        s+=wc+' ';
+        s+=(g.name||wc)+' ';
         if(max!=null&&min!=null) s+=Math.round(min)+'～'+Math.round(max)+'°C';
         else if(cur!=null) s+=T('当前 ')+Math.round(cur)+'°C';
         setText(s);
@@ -1459,14 +1916,14 @@ function ssFetchWeather(){
   var geoUrls=['https://ipwho.is/','https://ipapi.co/json/'];
   function tryGeo(i){
     if(i>=geoUrls.length){ setText('天气获取失败'); return; }
-    fetch(geoUrls[i]).then(function(r){return r.json();}).then(function(g){
+    ssFetchJson(geoUrls[i],8000).then(function(g){
       var lat=null,lon=null,en='';
       if(g){ lat=(g.latitude!=null)?g.latitude:null; lon=(g.longitude!=null)?g.longitude:null; en=g.city||g.region||''; }
       if(lat==null||lon==null) return tryGeo(i+1);
       var wurl='https://api.open-meteo.com/v1/forecast?latitude='+lat+'&longitude='+lon
         +'&current=temperature_2m,weather_code&daily=temperature_2m_min,temperature_2m_max&timezone=auto';
       Promise.all([
-        fetch(wurl).then(function(r){return r.json();}),
+        ssFetchJson(wurl,9000),
         ssCityName(lat,lon,en)
       ]).then(function(arr){
         var w=arr[0], city=arr[1];
@@ -1562,21 +2019,29 @@ function onWeatherCityChange(el){
   WEATHER_CITY=(el.value||'').trim();
   saveAll();
 }
-/* 天气城市：实时搜索候选（Open-Meteo 地理编码），输入首字/首字母即弹候选，点选填入 */
+/* 天气城市：优先内置中国行政区划表联想（中文/全拼/首字母，离线零延迟），表外再走 Open-Meteo */
 function onCityInput(){
   var v=(document.getElementById('weatherCity').value||'').trim();
   clearTimeout(window.__cityTimer);
   if(!v){ hideCityDD(); return; }
-  window.__cityTimer=setTimeout(function(){ searchCity(v); }, 300);
+  window.__cityTimer=setTimeout(function(){ searchCity(v); }, 200);
 }
 function onCityFocus(){ var v=(document.getElementById('weatherCity').value||'').trim(); if(v) searchCity(v); }
-function onCityBlur(){ window.__cityHideT=setTimeout(hideCityDD, 180); }
+function onCityBlur(){ window.__cityHideT=setTimeout(hideCityDD, 220); }
 function hideCityDD(){ var d=document.getElementById('cityDD'); if(d) d.style.display='none'; }
 async function searchCity(q){
+  var local=ssGeoLocalSearch(q,8);
+  if(local.length){ renderCityDD(local); return; }
+  if(/[\u4e00-\u9fa5]/.test(q)){
+    try{
+      var g=await ssGeoRemote(q);
+      renderCityDD(g?[{name:ssGeoDisp(g.name),admin1:g.prov,country:'中国'}]:[]);
+    }catch(e){ hideCityDD(); }
+    return;
+  }
   try{
     var url='https://geocoding-api.open-meteo.com/v1/search?name='+encodeURIComponent(q)+'&count=8&language=zh&format=json';
-    var r=await fetch(url,{cache:'no-store'});
-    var j=await r.json();
+    var j=await ssFetchJson(url,8000);
     renderCityDD(j.results||[]);
   }catch(e){ hideCityDD(); }
 }
@@ -1584,8 +2049,6 @@ function renderCityDD(list){
   var inp=document.getElementById('weatherCity'); var d=document.getElementById('cityDD');
   if(!inp||!d) return;
   if(document.activeElement!==inp){ hideCityDD(); return; }
-  var rect=inp.getBoundingClientRect();
-  d.style.position='fixed'; d.style.left=rect.left+'px'; d.style.top=(rect.bottom+4)+'px'; d.style.width=rect.width+'px';
   d.textContent='';
   if(!list.length){
     var e=document.createElement('div'); e.className='it empty'; e.textContent='无匹配城市，将按输入内容尝试定位';
@@ -1611,28 +2074,63 @@ async function confirmRestore(){
   showConfirm('恢复系统原始壁纸？','当前壁纸将恢复为飞牛默认图，并关闭每日更换与轮播（屏保不受影响，可随时在设置里重开）。','恢复',async function(){
     try{ var d=await api('action=restore&ajax=1'); toast(d.msg||'已恢复'); }
     catch(e){ toast('恢复失败'); }
-    refreshPage();
+    refreshPage(true);
   });
 }
 /* 文件浏览（仅图片） */
 var browseDir='';var browseHome='/vol1/';var pickSel={};
 function joinPath(dir,name){return dir.replace(/\/+$/,'')+'/'+name;}
-function openBrowse(){
-  browseDir=browseHome;
+async function pickFromNAS(){
+  /* 直接走目录浏览：系统选择器在内测/CLI 环境鉴权失败会二次弹窗，体验差。
+     上架后若官方环境鉴权正常，可恢复 SDK 调用。 */
+  openBrowse();
+}
+async function openBrowse(){
   pickSel={};
   document.getElementById('dirTitle').textContent='添加照片（可多选）';
   document.getElementById('dirUseBtn').textContent='加入';
   document.getElementById('dirUseBtn').classList.remove('disabled');
+  hideSrc();
   document.getElementById('dirMask').classList.add('show');
+  document.getElementById('dirPanel').classList.add('show');
+  // 从可列的授权目录开始（/vol1 根目录对包用户不可列）
+  try{
+    var h=await api('action=browsehome&ajax=1');
+    browseHome=h.home||'/vol1/';
+    var box=document.getElementById('dirHomes');
+    if(box){
+      box.innerHTML='';
+      (h.homes||[]).forEach(function(item){
+        var b=document.createElement('button');
+        b.textContent=item.name;
+        b.setAttribute('data-p',item.path);
+        b.onclick=function(){browseDir=item.path;pickSel={};loadDir();};
+        box.appendChild(b);
+      });
+      box.style.display=(h.homes&&h.homes.length>1)?'':'none';
+    }
+  }catch(e){}
+  browseDir=browseHome;
   loadDir();
 }
-function hideBrowse(){document.getElementById('dirMask').classList.remove('show');}
-document.getElementById('dirMask').addEventListener('click',function(e){if(e.target===this)hideBrowse();});
-/* 添加照片：来源选择（NAS 里的图片 / 本机电脑手机上传） */
-function showSrc(){document.getElementById('srcMask').classList.add('show');}
-function hideSrc(){document.getElementById('srcMask').classList.remove('show');}
-document.getElementById('srcMask').addEventListener('click',function(e){if(e.target===this)hideSrc();});
+function hideBrowse(){
+  document.getElementById('dirMask').classList.remove('show');
+  document.getElementById('dirPanel').classList.remove('show');
+}
+document.getElementById('dirMask').addEventListener('click',hideBrowse);
+/* 添加照片：来源选择（NAS 里的图片 / 本机电脑手机上传），紧贴「添加照片…」卡片下方 */
+function showSrc(){
+  hideBrowse();
+  document.getElementById('srcMask').classList.add('show');
+  document.getElementById('srcPop').classList.add('show');
+}
+function hideSrc(){
+  document.getElementById('srcMask').classList.remove('show');
+  document.getElementById('srcPop').classList.remove('show');
+}
+document.getElementById('srcMask').addEventListener('click',hideSrc);
 var UP_LIMIT=30*1024*1024; // 本机上传单张上限 30MB（避免大图拖慢缩略图与占用带宽）
+/* 首次授权引导：调官方 SDK 选目录，系统写 ACL + 授权记录 */
 function pickLocal(){var i=document.getElementById('localFiles'); i.value=''; i.click();}
 async function uploadLocal(input){
   var files=input.files; if(!files||!files.length) return;
@@ -1653,20 +2151,22 @@ async function uploadLocal(input){
     if(skip) msg+=(msg?T('，'):'')+skip+T(' 张超过 30MB 已跳过');
     if(fail) msg+=(msg?T('，'):'')+fail+T(' 张失败');
     toast(msg||'上传完成');
-    if(ok) refreshPage();
+    if(ok) refreshPage(true);
   }
 }
 async function loadDir(){
   var list=document.getElementById('dirList');
   list.innerHTML='<div class="empty">加载中…</div>';
   document.getElementById('dirPath').textContent=browseDir;
+  document.querySelectorAll('.dirHomes button').forEach(function(b){b.classList.toggle('cur',b.getAttribute('data-p')===browseDir);});
   var d;
   try{ d=await api('action=listdir&ajax=1&dir='+encodeURIComponent(browseDir)); }
   catch(e){list.innerHTML='<div class="empty">加载失败</div>';return;}
   if(!d.ok){list.innerHTML='<div class="empty">'+(d.msg||'读取失败')+'</div>';return;}
   var html='';
-  if(browseDir!=='/vol1/' && browseDir.replace(/\/[^/]*\/?$/,'')!==''){
+  if(browseDir!==browseHome && browseDir.replace(/\/[^/]*\/?$/,'')!==''){
     var up=browseDir.replace(/\/[^/]+\/?$/,'')||'/';
+    if(up.indexOf(browseHome.replace(/\/$/,''))!==0) up=browseHome;
     html+='<div class="diritem" data-up="'+encodeURIComponent(up)+'" onclick="goDir(decodeURIComponent(this.getAttribute(\'data-up\')))"><span class="ico">↩︎</span><span class="nm">返回上级</span></div>';
   }
   (d.dirs||[]).forEach(function(nm){
@@ -1705,7 +2205,7 @@ async function dirConfirm(){
   try{
     var d=await api('action=addfiles&ajax=1&kind=img&files='+encodeURIComponent(add.join('\n')));
     toast(d.msg||'已加入');
-    if(d.ok){hideBrowse();refreshPage();}
+    if(d.ok){hideBrowse();refreshPage(true);}
   }catch(e){toast('添加失败，请重试');}
   btn.classList.remove('disabled');
 }
@@ -1744,7 +2244,8 @@ function copyLogs(){
 var I18N_EN={
   '当前壁纸':'Current Wallpaper','每日精选':'Daily Picks','我的照片':'My Photos',
   '壁纸轮换':'Wallpaper Rotation','屏幕保护':'Screen Saver','系统':'System','关于':'About',
-  '添加照片…':'Add Photos…','添加照片':'Add Photos','添加照片（可多选）':'Add Photos (multiple)',
+  '每天自动换一张壁纸（每日精选 / 我的照片），刷新桌面或重新登录后显示':'One new wallpaper daily (Daily Picks / My Photos). Refresh desktop or sign in again to see it.',
+  '添加照片…':'Add Photos…','从 NAS 选择照片':'Pick Photos from NAS','文件选择器未就绪，请稍后重试':'File picker not ready, please retry','浏览 NAS 目录（需先授权）':'Browse NAS Folder (authorize first)','文件选择器未就绪，请用「浏览 NAS 目录」':'File picker not ready; use Browse NAS Folder','选择照片':'Pick Photos','加入壁纸池':'Add to Wallpapers','未选择照片或选择被取消':'No photo selected or selection cancelled','选择失败，请重试':'Selection failed, please retry','添加照片':'Add Photos','添加照片（可多选）':'Add Photos (multiple)',
   '自动轮换':'Auto Rotate','轮播间隔':'Rotation Interval','合并轮播':'Merge Rotation',
   '屏幕保护程序':'Screen Saver','屏保时间':'Saver Delay','显示天气':'Show Weather',
   '天气城市':'Weather City','开始屏保':'Start Screen Saver','查看运行日志':'View Logs',
@@ -1764,7 +2265,7 @@ var I18N_EN={
   '恢复系统原始壁纸？':'Restore default wallpaper?',
   '当前壁纸将恢复为飞牛默认图，并关闭每日更换与轮播（屏保不受影响，可随时在设置里重开）。':'Current wallpaper will revert to the fnOS default, and daily update & rotation will be turned off (screen saver is unaffected; you can re-enable anytime).',
   '恢复':'Restore','正在更新壁纸':'Updating wallpaper',
-  '飞牛正在重启网页服务，连接会短暂中断，请勿关闭页面。':'fnOS is restarting the web service; the connection may briefly drop. Please don\'t close this page.',
+  '飞牛正在更新壁纸，请稍候，请勿关闭页面。':'fnOS is updating the wallpaper; please wait and do not close this page.',
   '请稍候…':'Please wait…','每日自动更新':'Daily Auto-Update',
   '每日精选还是空的，首次安装或重启后会自动填充最近 7 天，也可稍后在设置里手动补齐。':'Daily Picks is empty; it fills with the last 7 days automatically after first install or reboot, or you can top it up manually in settings later.',
   '正在保存…':'Saving…','已保存':'Saved','保存失败，请重试':'Save failed, please retry',
@@ -1781,8 +2282,9 @@ var I18N_EN={
   '天气获取失败':'Weather unavailable',
   '未找到「':'City not found: ','」，请检查城市名':'',
   ' 张本机照片':' local photos',' 张超过 30MB 已跳过':' over 30MB skipped',' 张失败':' failed',
-  ' 张':' photos','当前 ':'Now ','，':',','飞牛视野 - 壁纸':'FnVista - Wallpaper'
-};
+  ' 张':' photos','当前 ':'Now ','，':',','飞牛视野 - 壁纸':'FnVista - Wallpaper',
+  '已应用：':'Applied: ','已固定显示 ':'Pinned: ',' 的壁纸（每日自动更新已暂停）':' (daily auto-update paused)',
+  };
 function T(s){ return (s==null)?s:(ssIsZh()? s : (I18N_EN[s]!==undefined? I18N_EN[s] : s)); }
 function i18nUnits(s){
   if(s==null) return s;
@@ -1837,6 +2339,7 @@ function i18nInit(){
   }
 }
 i18nInit();
+ensureRotSync();
 </script>
 </body>
 </html>

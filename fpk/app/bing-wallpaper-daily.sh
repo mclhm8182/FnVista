@@ -48,7 +48,7 @@ for a in "$@"; do
     --force)    FORCE=1 ;;
     --dry-run)  DRY=1 ;;
     --backfill) BACKFILL=1 ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "未知参数: $a（可用 --force / --backfill / --dry-run / --help）" >&2; exit 2 ;;
   esac
 done
@@ -57,6 +57,8 @@ log() { printf '[%s] %s\n' "$(date '+%F %T')" "$*" >> "$LOG_FILE"; }
 if [ -f "$LOG_FILE" ] && [ "$(stat -c%s "$LOG_FILE" 2>/dev/null || echo 0)" -gt 524288 ]; then
   tail -n 300 "$LOG_FILE" > "$LOG_FILE.tmp" 2>/dev/null && mv "$LOG_FILE.tmp" "$LOG_FILE"
 fi
+
+
 
 # 每日自动更新：文件缺失视为开启（默认行为）
 bing_auto_on() {
@@ -268,7 +270,7 @@ if [ "$BACKFILL" -eq 1 ]; then
    || curl -fsSL --max-time 30 -A "$UA" \
     "https://www.bing.com/HPImageArchive.aspx?format=js&idx=0&n=8&mkt=$MARKET" 2>/dev/null)
   if [ -z "${json:-}" ] || ! printf '%s' "$json" | grep -q '"images"'; then
-    printf 'done\n' > "$DATA_DIR/backfill.status" 2>/dev/null
+  printf 'done\n' > "$DATA_DIR/backfill.status" 2>/dev/null
     echo "回填失败：无法获取 Bing 归档" >&2; exit 1
   fi
   LIST=$(printf '%s' "$json" | python3 -c '

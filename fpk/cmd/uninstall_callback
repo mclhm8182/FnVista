@@ -50,4 +50,25 @@ rm -f "$CRON_FILE" "$DAILY_BIN" "$SET_BIN" \
       /usr/local/sbin/fnos-survival-check.sh
 ok "已停止轮播守护进程并删除定时任务与运行时脚本"
 
+# ---------- 3. 可选：删除应用数据目录（壁纸/日志/备份） ----------
+# v1.2.38：向导新增 wizard_purge_data 开关，默认 false（保留数据）。
+# 注意顺序：必须放在第 1 步「恢复壁纸」之后——恢复要读 orig/ 里的备份，
+# 先删数据会导致无法恢复。两个开关职责独立、不冲突：
+#   wizard_restore   = 桌面壁纸指针是否切回系统默认
+#   wizard_purge_data = 是否删除 /var/lib/fnos-wallpaper 数据目录
+case "${wizard_purge_data:-false}" in
+  true|1|True|TRUE|on|On|ON)
+    DATA_DIR="/var/lib/fnos-wallpaper"
+    if [ -d "$DATA_DIR" ]; then
+      rm -rf "$DATA_DIR"
+      ok "按用户选择已删除应用数据目录（壁纸、说明、日志、备份）: $DATA_DIR"
+    else
+      ok "应用数据目录不存在，无需删除"
+    fi
+    ;;
+  *)
+    ok "按用户选择保留应用数据目录（壁纸、日志、备份仍在 /var/lib/fnos-wallpaper）"
+    ;;
+esac
+
 exit 0

@@ -35,7 +35,16 @@ TH_DIR="/usr/trim/www/static/thumbnail_bg"
 BG="$BG_DIR/wallpaper-1.webp"
 TH="$TH_DIR/wallpaper-1.webp"
 
-WIDTH="${WALLPAPER_WIDTH:-2560}"
+# v1.2.21: 默认宽度由前端上报的实际屏幕分辨率决定（见 DATA_DIR/screen_width）。
+# 优先级：环境变量 WALLPAPER_WIDTH > 自动检测值 > 兜底 2560。
+# 前端上报上限 2560（多设备取最大值），普通用户零操作；
+# 3840 仅保留给手动设 WALLPAPER_WIDTH 的进阶用户。
+DATA_DIR="/var/lib/fnos-wallpaper"
+SCREEN_W=""
+[ -f "$DATA_DIR/screen_width" ] && SCREEN_W="$(cat "$DATA_DIR/screen_width" 2>/dev/null | tr -d '\r\n ')"
+case "$SCREEN_W" in ''|*[!0-9]*) SCREEN_W="2560" ;; esac
+[ "$SCREEN_W" -ge 960 ] 2>/dev/null && [ "$SCREEN_W" -le 3840 ] 2>/dev/null || SCREEN_W="2560"
+WIDTH="${WALLPAPER_WIDTH:-$SCREEN_W}"
 QUALITY="${WALLPAPER_QUALITY:-85}"
 THUMB_WIDTH="${WALLPAPER_THUMB_WIDTH:-350}"
 THUMB_QUALITY="${WALLPAPER_THUMB_QUALITY:-80}"
@@ -44,7 +53,6 @@ FFMPEG="$(command -v ffmpeg || true)"
 FFPROBE="$(command -v ffprobe || true)"
 NGINX_SVC="${FNOS_NGINX_SVC:-trim_nginx}"
 
-DATA_DIR="/var/lib/fnos-wallpaper"
 ORIG_DIR="$DATA_DIR/orig"
 APPLIED_DIR="$DATA_DIR/applied"
 CUSTOM_LIST="$APPLIED_DIR/custom.list"
@@ -138,6 +146,95 @@ transcode_jpg() {
   "$FFMPEG" -y -hide_banner -loglevel error \
     -i "$src" -vf "$vf" -q:v 2 -f image2 "$out" || return 1
   [ -s "$out" ] || return 1
+  return 0
+}
+
+# v1.2.29: 给桌面壁纸底部叠加 Bing 图片标题/说明（像屏保那样）。
+# 只对 bing-*.jpg 生效；用户照片不加字。文字写临时文件避免 drawtext 转义问题。
+add_bing_overlay() {
+  local img="$1" src="$2" meta="${2}.meta"
+  local fname="${src##*/}"
+  case "$fname" in bing-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].jpg) ;; *) return 0 ;; esac
+  [ -n "$FFMPEG" ] || return 0
+  [ -s "$meta" ] || return 0
+  local title desc
+  title="$(cut -f1 "$meta" 2>/dev/null | head -1)"
+  desc="$(cut -f2 "$meta" 2>/dev/null | head -1)"
+  [ -n "$title" ] || return 0
+  desc="$(printf '%s' "$desc" | python3 -c 'import sys; print(sys.stdin.read().strip()[:90])' 2>/dev/null)"
+  [ -n "$desc" ] || return 0
+  # 标题/说明拆段：说明拆中文段+英文括号段，中英分字体（部分设备无单一字体覆盖两者）
+  local TTS CN EN
+  TTS="$(printf '%s' "$title" | python3 -c 'import sys; print(sys.stdin.read().strip()[:40])' 2>/dev/null)"
+  CN="$(printf '%s' "$desc" | python3 -c 'import sys; print(sys.stdin.read().split("(")[0].strip())' 2>/dev/null)"
+  EN="$(printf '%s' "$desc" | python3 -c 'import sys; s=sys.stdin.read(); i=s.find("("); print(("("+s[i+1:]).strip() if i>=0 else "")' 2>/dev/null)"
+  # 字体：中文黑体（文泉驿正黑/Droid Sans Fallback），英文新罗马（Nimbus Roman=Times New Roman兼容版）
+  local FONT_CN="" FONT_EN=""
+  # v1.2.46: 中文优先打包的思源黑体 W500（子集化,OFL），与英文Inter同款精致字形；缺则回退系统黑体
+  APP_TARGET="${TRIM_APPDEST:-/var/apps/fnos-bing-wallpaper/target}"
+  for f in "$APP_TARGET/NotoSansSC-W500.ttf" \
+           /usr/share/fonts/truetype/wqy/wqy-zenhei.ttc \
+           /usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf; do
+    [ -f "$f" ] && { FONT_CN="$f"; break; }
+  done
+  # v1.2.44: 英文用打包的 Inter（OFL开源，仓库同款字形）；缺失回退 NimbusRoman-Bold
+  APP_TARGET="${TRIM_APPDEST:-/var/apps/fnos-bing-wallpaper/target}"
+  for f in "$APP_TARGET/inter.ttf" \
+           /usr/share/fonts/opentype/urw-base35/NimbusRoman-Bold.otf \
+           /usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf; do
+    [ -f "$f" ] && { FONT_EN="$f"; break; }
+  done
+  [ -n "$FONT_CN" ] && [ -n "$FONT_EN" ] || return 0
+  # 字号按实际图宽等比（基准1920→23px，2560→30px），标题比说明大4px
+  local IW
+  IW="$("$FFPROBE" -v error -select_streams v:0 -show_entries stream=width -of csv=p=0 "$img" 2>/dev/null | tr -d '\r\n,')"
+  case "$IW" in ''|*[!0-9]*) IW=1920 ;; esac
+  local FS=$(( IW * 23 / 1920 )); [ "$FS" -lt 18 ] && FS=18; [ "$FS" -gt 40 ] && FS=40
+  local TFS=$(( FS + 4 ))
+  # v1.2.41: 用 cropdetect 精确测各段实际渲染宽度，实现真正居中
+  measure_w() {  # $1=textfile $2=fontfile $3=fontsize -> echo width
+    local r
+    r="$(timeout 15 "$FFMPEG" -y -loglevel info -f lavfi -i color=c=black:s=4000x120 \
+         -vf "drawtext=fontfile='$2':textfile='$1':fontcolor=white:fontsize=$3:x=0:y=25,cropdetect=limit=16:round=2" \
+         -frames:v 3 -f null - 2>&1 | grep -o 'crop=[0-9]*' | tail -1 | cut -d= -f2)"
+    case "$r" in ''|*[!0-9]*) r=0 ;; esac
+    echo "$r"
+  }
+  local TFT TFC TFE OUT
+  TFT="$(mktemp)"; TFC="$(mktemp)"; TFE="$(mktemp)"; OUT="$(mktemp --suffix=.jpg)"
+  printf '%s' "$TTS" > "$TFT"
+  printf '%s' "$CN"  > "$TFC"
+  printf '%s' "$EN"  > "$TFE"
+  # 说明两段精确宽度 + 标题宽度
+  local CNW ENW TTW
+  [ -s "$TFC" ] && CNW="$(measure_w "$TFC" "$FONT_CN" "$FS")" || CNW=0
+  [ -s "$TFE" ] && ENW="$(measure_w "$TFE" "$FONT_EN" "$FS")" || ENW=0
+  TTW="$(measure_w "$TFT" "$FONT_CN" "$TFS")"
+  local GAP=14
+  local TOTAL=$((CNW+ENW+GAP))
+  # v1.2.42: 中文不描边保持清晰；英文用 NimbusRoman-Bold 真粗体字形
+  local VF=""
+  if [ -s "$TFT" ] && [ "$TTW" -gt 0 ]; then
+    VF="drawtext=fontfile='${FONT_CN}':textfile='${TFT}':fontcolor=white:fontsize=${TFS}:shadowcolor=black@0.8:shadowx=0:shadowy=2:x=(w-text_w)/2:y=h-$((115+FS+18))"
+  fi
+  # 说明两段拼排、整体居中
+  if [ -s "$TFC" ] && [ "$CNW" -gt 0 ]; then
+    [ -n "$VF" ] && VF="${VF},"
+    VF="${VF}drawtext=fontfile='${FONT_CN}':textfile='${TFC}':fontcolor=white:fontsize=${FS}:shadowcolor=black@0.8:shadowx=0:shadowy=2:x=(w-${TOTAL})/2:y=h-115"
+  fi
+  if [ -s "$TFE" ] && [ "$ENW" -gt 0 ]; then
+    [ -n "$VF" ] && VF="${VF},"
+    VF="${VF}drawtext=fontfile='${FONT_EN}':textfile='${TFE}':fontcolor=white:fontsize=${FS}:shadowcolor=black@0.8:shadowx=0:shadowy=2:x=(w-${TOTAL})/2+${CNW}+${GAP}:y=h-115"
+  fi
+  [ -n "$VF" ] || { rm -f "$TFT" "$TFC" "$TFE" "$OUT"; return 0; }
+  if timeout 30 "$FFMPEG" -y -hide_banner -loglevel error -i "$img" -vf "$VF" -q:v 2 -f image2 "$OUT" >/dev/null 2>&1 \
+     && [ -s "$OUT" ]; then
+    cat "$OUT" > "$img"
+    info "已叠加 Bing 标题「$title」+ 说明: $desc"
+  else
+    warn "叠加图片信息失败（不影响壁纸本身）"
+  fi
+  rm -f "$TFT" "$TFC" "$TFE" "$OUT"
   return 0
 }
 
@@ -422,18 +519,36 @@ case "${1:-}" in
 
     mkdir -p "$APPLIED_DIR" 2>/dev/null
     TMPJ="$APPLIED_DIR/desktop.jpg.tmp"
-    transcode_jpg "$SRC" "$TMPJ" "$WIDTH" || die "桌面壁纸转码失败"
+    # 桌面成图缓存：同一张源图 + 同一分辨率 + 同一叠加版本无需重复 ffmpeg 转码/叠加字幕，
+    # 点选刚轮播过的图或轮播循环回来时几乎秒切（缓存最多保留 16 张，覆盖 7 张 Bing + 最多 8 张照片 + 1 张余量）
+    CACHE_DIR="$APPLIED_DIR/cache"
+    CKEY="$(printf '%s|%s|%s|v1.2.49' "$SRC" "$(stat -c '%Y_%s' "$SRC" 2>/dev/null || echo 0)" "$WIDTH" | md5sum | cut -d' ' -f1)"
+    CFILE="$CACHE_DIR/$CKEY.jpg"
+    if [ -s "$CFILE" ]; then
+      cp -f "$CFILE" "$TMPJ" || die "写入桌面壁纸副本失败"
+    else
+      transcode_jpg "$SRC" "$TMPJ" "$WIDTH" || die "桌面壁纸转码失败"
+      add_bing_overlay "$TMPJ" "$SRC"
+      mkdir -p "$CACHE_DIR" 2>/dev/null
+      cp -f "$TMPJ" "$CFILE" 2>/dev/null
+      ls -1t "$CACHE_DIR"/*.jpg 2>/dev/null | tail -n +17 | xargs -r rm -f 2>/dev/null
+    fi
     mv -f "$TMPJ" "$APPLIED_DIR/desktop.jpg" || die "写入桌面壁纸副本失败"
     info "桌面图已生成 ($(stat -c%s "$APPLIED_DIR/desktop.jpg") 字节)"
 
     point_desktop_to_bing "$APPLIED_DIR/desktop.jpg"
     sync_custom_wallpaper_files "$APPLIED_DIR/desktop.jpg"
     printf '%s\n' "$(date '+%F %T')" > "$DATA_DIR/desktop_last"
+    # 记录真实来源与路径：Bing 用文件名，用户照片用完整路径（与设置页 data-p 比对一致，
+    # 否则后台轮播切到「我的照片」时高亮框对不上）
     case "${SRC##*/}" in
-      bing-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].jpg) echo "bing"  > "$DATA_DIR/applied_src" ;;
-      *) echo "photo" > "$DATA_DIR/applied_src" ;;
+      bing-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].jpg)
+        echo "bing"  > "$DATA_DIR/applied_src"
+        echo "${SRC##*/}" > "$DATA_DIR/applied_detail" ;;
+      *)
+        echo "photo" > "$DATA_DIR/applied_src"
+        echo "$SRC" > "$DATA_DIR/applied_detail" ;;
     esac
-    echo "${SRC##*/}" > "$DATA_DIR/applied_detail"
     echo "完成：桌面壁纸已更新（未改动登录页文件，网页不会断连）。"
     ;;
 
@@ -517,6 +632,7 @@ case "${1:-}" in
     if [ -n "$FFMPEG" ]; then
       "$FFMPEG" -y -hide_banner -loglevel error -i "$TMP_BG" -q:v 2 "$APPLIED_DIR/bing.jpg" 2>/dev/null \
         && info "jpg 副本已生成"
+      add_bing_overlay "$APPLIED_DIR/bing.jpg" "$SRC"
     fi
 
     # 桌面壁纸指向 Bing 自定义壁纸行（远程访问不走 CDN，见函数头注释）
@@ -525,11 +641,16 @@ case "${1:-}" in
     # 同步自定义壁纸行背后的文件（对抗 DB/前端缓存旧指向）
     sync_custom_wallpaper_files
 
+    # 记录真实来源与路径：Bing 用文件名，用户照片用完整路径（与设置页 data-p 比对一致，
+    # 否则后台轮播切到「我的照片」时高亮框对不上）
     case "${SRC##*/}" in
-      bing-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].jpg) echo "bing"  > "$DATA_DIR/applied_src" ;;
-      *) echo "photo" > "$DATA_DIR/applied_src" ;;
+      bing-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9].jpg)
+        echo "bing"  > "$DATA_DIR/applied_src"
+        echo "${SRC##*/}" > "$DATA_DIR/applied_detail" ;;
+      *)
+        echo "photo" > "$DATA_DIR/applied_src"
+        echo "$SRC" > "$DATA_DIR/applied_detail" ;;
     esac
-    echo "${SRC##*/}" > "$DATA_DIR/applied_detail"
 
     # 不 reload nginx：桌面壁纸走动态接口、登录页文件 no-cache，
     # reload 会瞬间断开所有前端连接（表现为「无法访问」），没有必要。
